@@ -64,7 +64,7 @@ def learning_signal_report(runner, before, post_prediction):
     if (cb.masks.shape != (shape[0]+1, shape[1], 1) or
             not np.isin(cb.masks, (0., 1.)).all() or not np.all(cb.masks[-1] == 0.) or
             not np.all(cb.bad_masks == 1.)):
-        raise ValueError('Learning-signal diagnostics require true terminal, untruncated episodes')
+        raise ValueError('Learning-signal diagnostics require complete rollout lanes without internal resets')
     if not np.all(cb.masks[1:-1] == 1.):
         raise ValueError('Parallel diagnostics require one complete episode per lane without autoresets')
     starts = np.zeros(shape[1], dtype=int)
@@ -150,6 +150,9 @@ def learning_signal_report(runner, before, post_prediction):
     frequencies = counts.astype(np.float64)/len(windows)
     use_gae = bool(getattr(cb, 'use_gae', runner.algo_args['algo'].get('use_gae', True)))
     return dict(scope='training_rollout', gamma=float(cb.gamma), gae_lambda=float(cb.gae_lambda),
+        final_truncated=cb.final_truncated[:, 0].astype(bool).tolist(),
+        final_bootstrap_value_reward_units=(cb.bootstrap_masks[-1]*before['next_prediction'][-1]).tolist(),
+        mc_scope='realized rewards within the sampled window, excluding any cutoff bootstrap',
         use_gae=use_gae, target_estimator='gae' if use_gae else 'discounted_return',
         actor_temporal_weighting='uniform_rollout_rows',
         actor_objective_reduction='mean over all rollout rows; configured active masks zero excluded rows',

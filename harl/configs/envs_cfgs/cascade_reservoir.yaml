@@ -1,4 +1,6 @@
 # Physical assumptions; the variable-head table is a sensitivity scenario.
+critic_remaining_horizon: false  # Append remaining decisions / episode length to the critic only.
+partial_episode_bootstrap: false  # Bootstrap training cutoffs from the physical next day.
 head_model: storage_sensitivity  # fixed reproduces the original typical-head model
 reservoir_ids: [WDD, BHT, XLD, XJB, THR]
 flow_observation_scale: 1.0  # Multiplies normalized inflow and release features 2, 11 and 15.

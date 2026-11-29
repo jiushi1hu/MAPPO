@@ -141,6 +141,10 @@ def _observation_dimensions(run):
         expected_critic, raw_dim, state_size = CASCADE_OBSERVATION_LAYOUTS[actor_layout]
         if not has_forecast:
             raise ValueError('The cascade actor observation layout requires the inflow forecast input hash')
+        if (expected_critic == 'concatenated_five_actor_observations_v2' and
+                run['comparison_context']['shared_settings']['physical_config'].get('critic_remaining_horizon', False)):
+            expected_critic = 'concatenated_five_actor_observations_with_remaining_horizon_v1'
+            state_size += 1
         if critic_layout != expected_critic:
             raise ValueError('The cascade actor observation layout requires the matching critic state layout')
         if architecture.get('critic_state_size') != state_size:

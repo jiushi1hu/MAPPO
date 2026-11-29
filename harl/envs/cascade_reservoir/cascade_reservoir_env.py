@@ -7,12 +7,13 @@ from harl.envs.cascade_reservoir.reservoir_physics import (
     ReservoirPhysics, InfeasibleCascade)
 from harl.envs.cascade_reservoir.reward import OperationReward, reward_settings
 from harl.envs.cascade_reservoir.episodes import (
-    DEFAULT_EPISODE_DAYS, DEFAULT_ACTION_BINS, positive_integer)
+    DEFAULT_EPISODE_DAYS, DEFAULT_ACTION_BINS, EpisodeData, positive_integer)
 from harl.envs.cascade_reservoir.level_ramp import (
     RAMP_LEVEL_TOLERANCE_M, daily_level_ramp_limits)
 
 ACTOR_OBSERVATION_LAYOUT = 'cascade_local_upstream_downstream_system_v8'
 CRITIC_STATE_LAYOUT = 'concatenated_five_actor_observations_v2'
+HORIZON_CRITIC_LAYOUT = 'concatenated_five_actor_observations_with_remaining_horizon_v1'
 
 # The order is a public data contract. Keep it identical for every reservoir.
 ACTOR_OBSERVATION_FEATURES = (
@@ -47,9 +48,9 @@ def actor_observation_features(use_daily_level_limits=None):
     return ACTOR_OBSERVATION_FEATURES
 
 
-def critic_state_size(use_daily_level_limits=None):
+def critic_state_size(use_daily_level_limits=None, remaining_horizon=False):
     """The critic receives WDD/BHT/XLD/XJB/THR observations in that order."""
-    return CRITIC_STATE_SIZE
+    return CRITIC_STATE_SIZE + int(remaining_horizon)
 
 
 def _level_curve(data, storage):
@@ -169,7 +170,8 @@ class CascadeReservoirEnv:
                     actor_observation_size=self.observation_size,
                     actor_observation_features=list(self.observation_features),
                     critic_state_layout=self.critic_state_layout, critic_state_size=self.state_size,
-                    critic_input_layout='concatenated_actor_observations_WDD_BHT_XLD_XJB_THR',
+                    critic_input_layout=('concatenated_actor_observations_WDD_BHT_XLD_XJB_THR' +
+                                        ('_then_remaining_horizon_fraction' if self.remaining_horizon else '')),
                     feature_normalization=dict(
                         flow_observation_scale=self.flow_observation_scale,
                         water_level='(level - operating_level_min) / operating_level_span',
@@ -190,8 +192,14 @@ class CascadeReservoirEnv:
                         'forward_local: each reservoir bounded only by its own storage interval; no upstream propagation'))
 
     def __init__(self, data, config, start_year=None, action_bins=DEFAULT_ACTION_BINS,
-                 episode_days=DEFAULT_EPISODE_DAYS):
+                 episode_days=DEFAULT_EPISODE_DAYS, *, training_cutoff=False):
         self.data = data
+        self.training_cutoff = training_cutoff
+        self.remaining_horizon = config.get('critic_remaining_horizon', False)
+        if not isinstance(self.remaining_horizon, bool) or not isinstance(config.get('partial_episode_bootstrap', False), bool):
+            raise ValueError('Critic remaining horizon and partial episode bootstrap settings must be boolean')
+        if self.remaining_horizon:
+            self.critic_state_layout = HORIZON_CRITIC_LAYOUT
         self.flow_observation_scale = validate_service_scale(
             config.get('flow_observation_scale', 1.), 'flow_observation_scale')
         self.physics = ReservoirPhysics(data, config)
@@ -209,6 +217,10 @@ class CascadeReservoirEnv:
         self.stop = self.start+self.episode_days
         if self.stop > len(data.dates):
             raise ValueError('Episode extends beyond the available daily data')
+        if training_cutoff:
+            if not isinstance(data, EpisodeData):
+                raise ValueError('A bootstrap cutoff requires a split-validated episode view')
+            self.successor_index = data.training_successor_index(self.start, self.stop)
         self.time_scale_days = self.episode_days
         self._storage_span = data.vmax-data.vmin
         self._level_min, self._level_max = data.levels(data.vmin), data.levels(data.vmax)
@@ -217,9 +229,7 @@ class CascadeReservoirEnv:
             raise ValueError('Operating storage and water-level ranges must be positive')
         self.observation_features = actor_observation_features(self.use_daily_level_limits)
         self.observation_size = len(self.observation_features)
-        self.state_size = critic_state_size(self.use_daily_level_limits)
-        if self.observation_size != 21 or self.state_size != 105:
-            raise ValueError('The cascade observation contract requires 21 actor and 105 critic features')
+        self.state_size = critic_state_size(self.use_daily_level_limits, self.remaining_horizon)
         self.observation_space = [Box(-np.inf, np.inf, (self.observation_size,), dtype=np.float32) for _ in range(5)]
         self.share_observation_space = [Box(-np.inf, np.inf, (self.state_size,), dtype=np.float32) for _ in range(5)]
         if (isinstance(action_bins, bool) or
@@ -337,18 +347,30 @@ class CascadeReservoirEnv:
 
     def state(self):
         """Concatenate WDD/BHT/XLD/XJB/THR actor observations for the critic."""
-        if self.index == self.stop:
-            return np.zeros(self.state_size, dtype=np.float32)
-        return self.actor_observations().reshape(-1).copy()
+        if self.index == self.stop and self.training_cutoff:
+            source = self.data.source
+            index = self.successor_index
+            limits = source.load_daily_level_limits() if self.use_daily_level_limits else None
+            observations = self._decision_observations(source, limits, index)
+        else:
+            observations = self.actor_observations()
+        state = observations.reshape(-1)
+        if self.remaining_horizon:
+            fraction = np.float32((self.stop - self.index) / self.episode_days)
+            state = np.append(state, fraction)
+        return state
 
     def actor_observations(self):
         """Return the fixed local/upstream/downstream/shared-system layout."""
         if self.index == self.stop:
             return np.zeros((5,self.observation_size),dtype=np.float32)
-        return actor_observations_from_components(self.data, self.level_limits,
+        return self._decision_observations(self.data, self.level_limits, self.index)
+
+    def _decision_observations(self, data, limits, index):
+        return actor_observations_from_components(data, limits,
             self.storage[None], self.previous_release[None],
             self.previous_requested_action[None], self.previous_power[None], self.previous_turbine[None],
-            np.asarray([self.index], dtype=np.int64), flow_observation_scale=self.flow_observation_scale)[0]
+            np.asarray([index], dtype=np.int64), flow_observation_scale=self.flow_observation_scale)[0]
 
     def _observations(self):
         state = np.repeat(self.state()[None,:],5,axis=0)
@@ -421,6 +443,8 @@ class CascadeReservoirEnv:
         self.previous_turbine = result['turbine'].copy()
         self.index += 1
         done = self.index == self.stop
+        for info in infos:
+            info.update(terminated=done and not self.training_cutoff, truncated=done and self.training_cutoff)
         obs,state,available = self._observations()
         return obs,state,result['mixed_rewards'].astype(np.float32).reshape(5,1), \
             np.full(5,done,dtype=bool),infos,available

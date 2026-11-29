@@ -27,7 +27,7 @@ from harl.envs.cascade_reservoir.level_ramp import (
 from harl.runners.cascade_mappo_runner import (
     CascadeMAPPORunner, value_normalization_update_schedule)
 from harl.envs.cascade_reservoir.cascade_reservoir_env import (
-    ACTOR_OBSERVATION_LAYOUT, CRITIC_STATE_LAYOUT,
+    ACTOR_OBSERVATION_LAYOUT, CRITIC_STATE_LAYOUT, HORIZON_CRITIC_LAYOUT,
     actor_observation_features, critic_state_size)
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -234,9 +234,9 @@ def checkpoint_directories(episode_log, seeds, enabled=False):
     return {seed: path.with_name(path.stem+'_seed'+str(seed)+'_checkpoints') for seed in seeds}
 
 
-def check_episode_inputs(data,physical,years,days,bins):
+def check_episode_inputs(data,physical,years,days,bins, *, training_cutoff=False):
     """Validate the episode view and reset observations, without a future-flow solver."""
-    env=episode_environment(data,physical,years,days,bins)
+    env=episode_environment(data,physical,years,days,bins,training_cutoff=training_cutoff)
     if len(env.data.dates) != days or env.stop-env.start != days:
         raise ValueError('Episode inputs must contain exactly episode_days daily rows')
     if env.actor_observations().shape != (5,env.observation_size) or env.state().shape != (env.state_size,):
@@ -253,9 +253,10 @@ def run_parallel_experiment(data, physical, config, args):
     interval=positive_integer(config['experiment']['log_interval'],'log_interval')
     if episodes % count:
         raise ValueError('episodes must be divisible by parallel_envs')
-    windows=training_windows(data,days)
+    bootstrap=physical.get('partial_episode_bootstrap', False)
+    windows=training_windows(data,days,require_successor=bootstrap)
     sampling_mode=validate_sampling_mode(config['experiment'].get('window_sampling','coverage_balanced'))
-    training_samplers={seed:TrainingWindowSampler(data,days,episodes,count,seed,mode=sampling_mode)
+    training_samplers={seed:TrainingWindowSampler(data,days,episodes,count,seed,mode=sampling_mode,require_successor=bootstrap)
                        for seed in config['experiment']['seeds']}
     bins=config['model']['action_bins']
     trajectory_enabled=config['experiment'].get('trajectory_diagnostics',False)
@@ -295,8 +296,10 @@ def run_parallel_experiment(data, physical, config, args):
     evaluation_years=list(data.evaluation_years)
     print('Checking {} training windows{} ...'.format(len(windows),
           ' and the evaluation sequence' if not args.skip_final_evaluation else ''),flush=True)
-    for years in list(windows.values())+([] if args.skip_final_evaluation else [evaluation_years]):
-        check_episode_inputs(data,physical,years,days,bins)
+    for years in windows.values():
+        check_episode_inputs(data,physical,years,days,bins,training_cutoff=bootstrap)
+    if not args.skip_final_evaluation:
+        check_episode_inputs(data,physical,evaluation_years,days,bins)
     check_episode_inputs(data,physical,periodic_window['source_years'],PERIODIC_EVALUATION_DAYS,bins)
     sources=sorted(list((ROOT/'harl').rglob('*.py'))+list((ROOT/'examples').glob('*.py'))+
                    list((ROOT/'harl/configs').rglob('*.yaml')))
@@ -312,12 +315,13 @@ def run_parallel_experiment(data, physical, config, args):
         normalization=SYSTEM_NORMALIZATION_LABELS[advantage_mode(config['algo'])])
     daily_limits=physical.get('use_daily_level_limits',True)
     raw_observation_dim=len(actor_observation_features(daily_limits))
+    horizon=physical.get('critic_remaining_horizon',False)
     actor_architecture=dict(parameter_sharing=True,network_count=1,optimizer_count=1,
         raw_observation_dim=raw_observation_dim,network_observation_dim=raw_observation_dim,
         identity_features='none',critic_output_dim=CascadeMAPPORunner.critic_output_dim,
         actor_observation_layout=ACTOR_OBSERVATION_LAYOUT,
-        critic_state_layout=CRITIC_STATE_LAYOUT,
-        critic_state_size=critic_state_size(daily_limits))
+        critic_state_layout=HORIZON_CRITIC_LAYOUT if horizon else CRITIC_STATE_LAYOUT,
+        critic_state_size=critic_state_size(daily_limits, horizon))
     comparison_context=json.loads(json.dumps(dict(shared_settings=dict(
         episode_horizon_days=days,parallel_environments=count,episodes_per_seed=episodes,
         gamma=config['algo']['gamma'],action_bins=bins,seeds=config['experiment']['seeds'],

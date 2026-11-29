@@ -31,26 +31,27 @@ def _worker(connection):
                 if command == 'reset':
                     env = metrics = energy = recorder = None
                     years, episode = value
-                    env = episode_environment(data, physical, years, days, bins)
+                    env = episode_environment(data, physical, years, days, bins,
+                        training_cutoff=physical.get('partial_episode_bootstrap', False))
                     metrics, energy = EpisodeRewardMetrics(gamma), np.zeros(5)
                     recorder = FeasibilityRecorder(env.physics.feasibility_mode)
                     result = dict(obs=env.actor_observations(), state=env.state(), pid=os.getpid())
                 elif command == 'step':
                     if env is None or env.index >= env.stop:
                         raise RuntimeError('Explicit reset is required before stepping an episode')
-                    env.step(value)
+                    obs, states, _, dones, infos, _ = env.step(value)
                     transition = env.last_transition
                     metrics.update(transition)
                     recorder.capture(transition)
                     energy += transition['energy']
-                    done = env.index == env.stop
-                    result = dict(obs=env.actor_observations(), state=env.state(),
-                                  transition=transition, done=done)
+                    done = bool(dones[0])
+                    result = dict(obs=obs, state=states[0], transition=transition, done=done,
+                                  truncated=infos[0]['truncated'], terminated=infos[0]['terminated'])
                     if done:
                         record = episode_record(env, metrics, energy, seed, episode,
                                                 gamma, trace, 0,
                                                 feasibility=recorder.summary())
-                        record['worker_pid'] = os.getpid()
+                        record.update(worker_pid=os.getpid(), terminated=result['terminated'], truncated=result['truncated'])
                         result.update(episode_record=record, reward_metrics=metrics.summary())
                 else:
                     raise ValueError('Unknown cascade worker command')

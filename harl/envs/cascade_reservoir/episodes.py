@@ -1,5 +1,6 @@
 """Fixed five-year episodes with explicit calendar views and split isolation."""
 import copy
+from datetime import timedelta
 import numpy as np
 
 DEFAULT_EPISODE_DAYS = 1825
@@ -12,7 +13,15 @@ def positive_integer(value, name):
     return int(value)
 
 
-def training_windows(data, days=DEFAULT_EPISODE_DAYS):
+def has_training_successor(data, last):
+    """Only the immediately following calendar day in the training split is eligible."""
+    following = last + 1
+    return (following < len(data.dates) and
+            data.dates[following] == data.dates[last] + timedelta(days=1) and
+            data.dates[following].year in data.training_years)
+
+
+def training_windows(data, days=DEFAULT_EPISODE_DAYS, *, require_successor=False):
     """Jan-1 starts whose entire consecutive daily window belongs to training."""
     days = positive_integer(days, 'episode_days')
     allowed = set(data.training_years)
@@ -23,7 +32,7 @@ def training_windows(data, days=DEFAULT_EPISODE_DAYS):
         if stop > len(data.dates):
             continue
         years = list(dict.fromkeys(d.year for d in data.dates[start:stop]))
-        if set(years).issubset(allowed):
+        if set(years).issubset(allowed) and (not require_successor or has_training_successor(data, stop-1)):
             windows[int(year)] = years
     if not windows:
         raise ValueError('No complete training-only windows for episode_days={}'.format(days))
@@ -72,6 +81,14 @@ class EpisodeData:
             raise ValueError('Year selection is not contiguous in this episode sequence')
         return int(selected[0]), int(selected[-1])+1
 
+    def training_successor_index(self, start, stop):
+        indices = self.source_indices[start:stop]
+        if (not set(self.years[start:stop]).issubset(self.source.training_years)
+                or not np.all(np.diff(indices) == 1)
+                or not has_training_successor(self.source, indices[-1])):
+            raise ValueError('Partial-episode bootstrap requires a consecutive training window and training successor')
+        return int(indices[-1]) + 1
+
     def load_daily_level_limits(self):
         """Slice action-date rows without shifting their next-state limits."""
         if self.daily_level_limits is None:
@@ -87,8 +104,8 @@ class EpisodeData:
 
 
 def episode_environment(data, physical, years, days=DEFAULT_EPISODE_DAYS,
-                        action_bins=DEFAULT_ACTION_BINS):
+                        action_bins=DEFAULT_ACTION_BINS, *, training_cutoff=False):
     from harl.envs.cascade_reservoir.cascade_reservoir_env import CascadeReservoirEnv
     view = EpisodeData(data, years, days)
-    return CascadeReservoirEnv(view, physical, start_year=years[0],
+    return CascadeReservoirEnv(view, physical, training_cutoff=training_cutoff, start_year=years[0],
                                action_bins=action_bins, episode_days=days)

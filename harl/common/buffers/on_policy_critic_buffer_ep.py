@@ -65,15 +65,25 @@ class OnPolicyCriticBufferEP:
         # Buffer for bad masks indicating truncation and termination. If 0, trunction; if 1 and masks is 0, termination; else, not done yet.
         self.bad_masks = np.ones_like(self.masks)
 
+        self.final_truncated = np.zeros_like(self.masks[-1], dtype=bool)
         self.step = 0
 
     def insert(
-        self, share_obs, value_preds, rewards, masks, bad_masks
+        self, share_obs, value_preds, rewards, masks, bad_masks, *, truncated=None
     ):
         """Insert data into buffer."""
         expected = (self.n_rollout_threads, self.critic_output_dim)
         if np.shape(value_preds) != expected or np.shape(rewards) != expected:
             raise ValueError("Critic values and rewards must match every rollout lane and reward channel")
+        if truncated is not None:
+            truncated = np.asarray(truncated)
+            if truncated.shape != self.final_truncated.shape or truncated.dtype != np.bool_:
+                raise ValueError('Expected one boolean truncation flag per rollout lane')
+            if truncated.any() and (self.step != self.episode_length-1 or
+                    np.any(np.asarray(masks)[truncated] != 0) or np.any(np.asarray(bad_masks)[truncated] != 1)):
+                raise ValueError('Bootstrap requires a final cutoff with a physical successor and a stopped trace')
+        if self.step == self.episode_length-1:
+            self.final_truncated[:] = False if truncated is None else truncated
         self.share_obs[self.step + 1] = share_obs.copy()
         self.value_preds[self.step] = value_preds.copy()
         self.rewards[self.step] = rewards.copy()
@@ -81,6 +91,13 @@ class OnPolicyCriticBufferEP:
         self.bad_masks[self.step + 1] = bad_masks.copy()
 
         self.step = (self.step + 1) % self.episode_length
+
+    @property
+    def bootstrap_masks(self):
+        """Reset masks stop traces; a final time limit can still bootstrap its TD target."""
+        masks = self.masks.copy()
+        masks[-1] = np.maximum(masks[-1], self.final_truncated)
+        return masks
 
     def compute_returns(self, next_value, value_normalizer=None):
         """Compute independent reward-channel returns with shared episode boundaries.
@@ -90,11 +107,12 @@ class OnPolicyCriticBufferEP:
         """
         if np.shape(next_value) != (self.n_rollout_threads, self.critic_output_dim):
             raise ValueError("Critic bootstrap must match every rollout lane and reward channel")
+        self.value_preds[-1] = next_value
+        bootstrap_masks = self.bootstrap_masks
         if (
             self.use_proper_time_limits
         ):  # consider the difference between truncation and termination
             if self.use_gae:  # use GAE
-                self.value_preds[-1] = next_value
                 gae = 0
                 for step in reversed(range(self.rewards.shape[0])):
                     if value_normalizer is not None:  # use ValueNorm
@@ -102,7 +120,7 @@ class OnPolicyCriticBufferEP:
                             self.rewards[step]
                             + self.gamma
                             * value_normalizer.denormalize(self.value_preds[step + 1])
-                            * self.masks[step + 1]
+                            * bootstrap_masks[step + 1]
                             - value_normalizer.denormalize(self.value_preds[step])
                         )
                         gae = (
@@ -118,7 +136,7 @@ class OnPolicyCriticBufferEP:
                             self.rewards[step]
                             + self.gamma
                             * self.value_preds[step + 1]
-                            * self.masks[step + 1]
+                            * bootstrap_masks[step + 1]
                             - self.value_preds[step]
                         )
                         gae = (
@@ -134,7 +152,7 @@ class OnPolicyCriticBufferEP:
                 for step in reversed(range(self.rewards.shape[0])):
                     if value_normalizer is not None:  # use ValueNorm
                         self.returns[step] = (
-                            self.returns[step + 1] * self.gamma * self.masks[step + 1]
+                            self.returns[step + 1] * self.gamma * bootstrap_masks[step + 1]
                             + self.rewards[step]
                         ) * self.bad_masks[step + 1] + (
                             1 - self.bad_masks[step + 1]
@@ -143,7 +161,7 @@ class OnPolicyCriticBufferEP:
                         )
                     else:  # do not use ValueNorm
                         self.returns[step] = (
-                            self.returns[step + 1] * self.gamma * self.masks[step + 1]
+                            self.returns[step + 1] * self.gamma * bootstrap_masks[step + 1]
                             + self.rewards[step]
                         ) * self.bad_masks[step + 1] + (
                             1 - self.bad_masks[step + 1]
@@ -152,7 +170,6 @@ class OnPolicyCriticBufferEP:
                         ]
         else:  # do not consider the difference between truncation and termination, i.e. all done episodes are terminated
             if self.use_gae:  # use GAE
-                self.value_preds[-1] = next_value
                 gae = 0
                 for step in reversed(range(self.rewards.shape[0])):
                     if value_normalizer is not None:  # use ValueNorm
@@ -160,7 +177,7 @@ class OnPolicyCriticBufferEP:
                             self.rewards[step]
                             + self.gamma
                             * value_normalizer.denormalize(self.value_preds[step + 1])
-                            * self.masks[step + 1]
+                            * bootstrap_masks[step + 1]
                             - value_normalizer.denormalize(self.value_preds[step])
                         )
                         gae = (
@@ -175,7 +192,7 @@ class OnPolicyCriticBufferEP:
                             self.rewards[step]
                             + self.gamma
                             * self.value_preds[step + 1]
-                            * self.masks[step + 1]
+                            * bootstrap_masks[step + 1]
                             - self.value_preds[step]
                         )
                         gae = (
@@ -188,7 +205,7 @@ class OnPolicyCriticBufferEP:
                                     value_normalizer.denormalize(next_value))
                 for step in reversed(range(self.rewards.shape[0])):
                     self.returns[step] = (
-                        self.returns[step + 1] * self.gamma * self.masks[step + 1]
+                        self.returns[step + 1] * self.gamma * bootstrap_masks[step + 1]
                         + self.rewards[step]
                     )
 

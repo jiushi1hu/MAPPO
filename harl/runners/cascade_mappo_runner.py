@@ -89,7 +89,8 @@ class CascadeMAPPORunner(OnPolicyMARunner):
             count = positive_integer(args['algo'][key], key)
             if self.length*self.n_envs % count:
                 raise ValueError(key+' must divide all collected daily transitions')
-        self.windows = training_windows(data, self.length)
+        self.partial_episode_bootstrap = physical_config.get('partial_episode_bootstrap', False)
+        self.windows = training_windows(data, self.length, require_successor=self.partial_episode_bootstrap)
         self.periodic_window = (select_periodic_window(data) if periodic_window is None else
                                 copy.deepcopy(periodic_window))
         self.training_window_starts = tuple(self.windows)
@@ -210,7 +211,7 @@ class CascadeMAPPORunner(OnPolicyMARunner):
 
     def _make_training_sampler(self, episodes):
         return TrainingWindowSampler(self.data, self.length, episodes, self.n_envs,
-                                     self.seed, mode=self.window_sampling_mode)
+                                     self.seed, mode=self.window_sampling_mode, require_successor=self.partial_episode_bootstrap)
 
     def training_coverage_summary(self):
         return self.training_sampler.coverage_summary(self.sampled_window_starts)
@@ -301,7 +302,8 @@ class CascadeMAPPORunner(OnPolicyMARunner):
                              np.ones((self.n_envs, 1), dtype=np.float32))
                     b.active_masks[t] = controls[:, i:i+1]
                 rewards = np.asarray([[row['system_reward']] for row in transitions], dtype=np.float32)
-                cb.insert(state, _t2n(values), rewards, next_masks, np.ones_like(next_masks))
+                cb.insert(state, _t2n(values), rewards, next_masks, np.ones_like(next_masks),
+                          truncated=np.asarray([r['truncated'] for r in results])[:, None])
                 forced += int((controls == 0).sum())
                 largest_residual = max(largest_residual,
                     max(float(np.abs(r['residual']).max()) for r in transitions))

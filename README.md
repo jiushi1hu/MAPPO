@@ -173,9 +173,12 @@ the fixed horizon need not end on December 31.
 
 MAPPO uses one shared actor and optimizer. Each reservoir provides a local
 observation with the same feature layout. The centralized critic receives all
-five observations and predicts one mixed-return value per reservoir. Each
-reservoir contributes its own GAE channel to the pooled actor batch. By default,
-each channel is normalized over all rollout days and parallel lanes.
+five observations (105 features) and predicts one scalar system return. Each
+rollout transition contributes one system reward and one GAE advantage. The
+default normalizes that advantage across days and rollout lanes before the
+five reservoir observations are pooled for the shared actor update. The
+`active_rows` option uses transitions with at least one controllable reservoir.
+Individual mixed rewards are retained in the diagnostics.
 
 The actor uses a clipped PPO objective based on the ratio of its current action
 probability to the probability saved during collection. Forced actions have zero
@@ -246,8 +249,7 @@ conda run --no-capture-output -n base python -B examples/plot_cascade.py \
 Use `--categories learning`, `--categories ecological_violation_rate`, or
 `--categories trajectories` for individual
 figures. `--trajectory-seed` defaults to the first configured seed. The
-trajectory category uses the saved daily CSVs. System return is a performance
-metric. Training uses the per-reservoir mixed rewards.
+trajectory category uses the saved daily CSVs. System return is the learning objective for scalar-critic runs.
 
 ## Held-out ecological-flow violations
 

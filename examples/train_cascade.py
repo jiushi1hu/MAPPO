@@ -53,6 +53,10 @@ def main(argv=None):
     parser.add_argument('--gae-lambda',type=float,help='GAE trace parameter in [0,1]')
     parser.add_argument('--advantage-normalization', choices=tuple(NORMALIZATION_LABELS),
                         help='Rows used to standardize the common system advantage (default: all_rows)')
+    parser.add_argument('--critic-remaining-horizon', action='store_true',
+                        help='Append remaining episode days / episode length to the Critic input')
+    parser.add_argument('--partial-episode-bootstrap', action='store_true',
+                        help='Bootstrap training cutoffs from the next chronological training state')
     parser.add_argument('--ppo-epochs',type=int,help='Actor optimization epochs per collection round')
     parser.add_argument('--head-model',choices=HEAD_MODELS)
     parser.add_argument('--feasibility-mode',choices=FEASIBILITY_MODES,
@@ -108,6 +112,9 @@ def main(argv=None):
         parser.error('--checkpoint-interval requires --save-checkpoints')
     config, physical = load_configuration()
     exp, train, model, algo = (config[key] for key in ('experiment','train','model','algo'))
+    for name in ('critic_remaining_horizon', 'partial_episode_bootstrap'):
+        if getattr(args, name):
+            physical[name] = True
     for name in ('episodes','log_interval','seeds','window_sampling'):
         value = getattr(args,name)
         if value is not None:

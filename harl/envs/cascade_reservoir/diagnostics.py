@@ -51,8 +51,8 @@ def fit_metrics(target, prediction):
 def monte_carlo_returns(rewards, masks, gamma):
     """Realized discounted reward-to-go, with no critic bootstrap.
 
-    The calendar rollout ends at a true terminal state. Masks also keep an
-    internal terminal boundary from leaking rewards into the preceding episode.
+    Only rewards observed inside this window enter the reference, including
+    when the learning target bootstraps at its cutoff. Masks stop at resets.
     """
     rewards = np.asarray(rewards, dtype=np.float64)
     masks = np.asarray(masks, dtype=np.float64)

@@ -50,7 +50,7 @@ class TrainingWindowSampler:
     """
 
     def __init__(self, data, episode_days, episodes, batch_size, seed,
-                 mode='coverage_balanced'):
+                 mode='coverage_balanced', *, require_successor=False):
         self.episode_days = positive_integer(episode_days, 'episode_days')
         self.episodes = positive_integer(episodes, 'episodes')
         self.batch_size = positive_integer(batch_size, 'parallel_envs')
@@ -61,7 +61,7 @@ class TrainingWindowSampler:
             raise ValueError('Seed must be an integer between 0 and 4294967295')
         self.seed = int(seed)
         self.mode = validate_sampling_mode(mode)
-        self.windows = training_windows(data, self.episode_days)
+        self.windows = training_windows(data, self.episode_days, require_successor=require_successor)
         self.window_starts = tuple(self.windows)
         self.training_years = tuple(sorted(int(year) for year in data.training_years))
         self._window_index = {year:i for i, year in enumerate(self.window_starts)}

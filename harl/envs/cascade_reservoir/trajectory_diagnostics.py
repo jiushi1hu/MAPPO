@@ -56,7 +56,7 @@ TRAJECTORY_DIAGNOSTIC_FIELDS = (
     'effective_action_log_probability', 'entropy', *ECOLOGICAL_ACTION_DIAGNOSTIC_FIELDS,
     'learning_reward',
     'learning_reward_source', 'value_basis', 'critic_reward_layout', 'own_reward_for_learning',
-    'own_value_frozen', 'own_next_value_frozen', 'next_state_mask', 'td_residual',
+    'own_value_frozen', 'own_next_value_frozen', 'next_state_mask', 'bootstrap_mask', 'td_residual',
     'gae_target', 'raw_advantage', 'normalized_advantage', 'realized_reward_to_go',
     'episode_time_weight', 'policy_objective_weight', 'actor_advantage_estimator',
 )
@@ -289,7 +289,7 @@ class TrajectoryDiagnosticsWriter:
         masks = _array(cb.masks, (days+1, lanes, 1), 'masks')
         if (not np.isin(masks, (0., 1.)).all() or not np.all(masks[-1] == 0.) or
                 not np.all(masks[1:-1] == 1.) or not np.all(cb.bad_masks == 1.)):
-            raise ValueError('Trajectory diagnostics require complete terminal episodes without truncation')
+            raise ValueError('Trajectory diagnostics require complete rollout lanes without internal resets')
         gamma = _number(cb.gamma, 'gamma')
         if not 0. <= gamma <= 1.:
             raise ValueError('gamma must be between zero and one')
@@ -339,6 +339,7 @@ class TrajectoryDiagnosticsWriter:
         if collection_update != self._batch['update']-1:
             raise ValueError('Collection policy must precede the trajectory optimization update')
         rewards, frozen, masks, gamma, actors = self._learning_arrays(runner, before)
+        bootstrap_masks = runner.critic_buffer.bootstrap_masks
         requirements = getattr(runner.data, 'service_requirements', None)
         thresholds = (None if requirements is None else
                       _array(requirements.ecological_flow_m3s, (len(IDS),), 'ecological thresholds'))
@@ -391,8 +392,9 @@ class TrajectoryDiagnosticsWriter:
                         own_value_frozen=float(frozen['prediction'][t,lane,channel]),
                         own_next_value_frozen=float(frozen['next_prediction'][t,lane,channel]),
                         next_state_mask=float(masks[t+1,lane,0]),
+                        bootstrap_mask=float(bootstrap_masks[t+1,lane,0]),
                         td_residual=float(rewards[t,lane,channel]+gamma*frozen['next_prediction'][t,lane,channel]*
-                                          masks[t+1,lane,0]-frozen['prediction'][t,lane,channel]),
+                                          bootstrap_masks[t+1,lane,0]-frozen['prediction'][t,lane,channel]),
                         gae_target=float(frozen['gae_targets'][t,lane,channel]),
                         raw_advantage=float(actor['raw'][t,lane,0]),
                         normalized_advantage=float(actor['normalized'][t,lane,0]),
@@ -421,7 +423,7 @@ class TrajectoryDiagnosticsWriter:
                         windows['october_may'][reservoir].update(row, transition['timestep_seconds'])
         self.stream.flush()
         self.rows_written += count
-        summary = dict(schema='cascade_trajectory_v5', file=str(self.path.resolve()), rows=count,
+        summary = dict(schema='cascade_trajectory_v6', file=str(self.path.resolve()), rows=count,
             collection_policy_update=collection_update, optimization_update=batch['update'],
             total_rows_written=self.rows_written, episode_horizon_days=len(self._transitions),
             parallel_environments=len(batch['episode_ids']), gamma=gamma,

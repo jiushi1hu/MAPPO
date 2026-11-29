@@ -290,7 +290,11 @@ def load_checkpoint(path, data_root=None):
         settings = metadata['settings']
         if _digest(settings) != metadata['settings_sha256']:
             raise ValueError('Checkpoint effective settings hash mismatch')
-        if metadata['source_hashes'] != _source_hashes():
+        # The pre-horizon scalar checkpoint has the same default inference contract.
+        legacy_scalar = (_digest(metadata['source_hashes']) ==
+            '968c442c856499efe169b0476fdb89839f5945568ded23413f79ff2a1dff438a' and
+            not any(settings['physical'].get(key) for key in ('critic_remaining_horizon', 'partial_episode_bootstrap')))
+        if metadata['source_hashes'] != _source_hashes() and not legacy_scalar:
             raise ValueError('Checkpoint implementation source/config hash mismatch')
         if metadata['reservoir_ids'] != list(IDS):
             raise ValueError('Checkpoint reservoir IDs disagree with the five-reservoir cascade')
@@ -462,7 +466,9 @@ class FrozenCascadePolicy:
                     isinstance(index, (bool, np.bool_)) or not isinstance(index, (int, np.integer)) or
                     not 0 <= index < self.action_bins):
                 raise ValueError('Overrides require (one-based step, reservoir ID): valid discrete index')
-        env = episode_environment(self.data, self.physical_config, years, days, self.action_bins)
+        training_cutoff = phase == 'training_evaluation' and self.physical_config.get('partial_episode_bootstrap', False)
+        env = episode_environment(self.data, self.physical_config, years, days, self.action_bins,
+                                  training_cutoff=training_cutoff)
         initial = env.storage.copy()
         limits, metrics = DailyLimitMetrics(env), EpisodeRewardMetrics(self.gamma)
         rows, rewards, value_history, next_value_history = [], [], [], []
@@ -488,7 +494,8 @@ class FrozenCascadePolicy:
                 _attach_evaluation_progress(exc, env, metrics, energy)
                 raise
             transition = env.last_transition
-            next_values = np.zeros(self.critic_output_dim) if step == days else self._values(env.state())
+            next_values = (np.zeros(self.critic_output_dim) if step == days and not training_cutoff
+                           else self._values(env.state()))
             metrics.update(transition)
             limits.update()
             energy += float(transition['energy'].sum())
@@ -606,7 +613,7 @@ class FrozenCascadePolicy:
         return dict(status='ok', phase=phase, seed=self.metadata['seed'],
             policy_update=self.metadata['policy_update'], policy_episode=self.metadata['policy_episode'],
             training_steps=self.metadata['training_steps'], source_years=used_years,
-            episode_horizon_days=days, completed_steps=days,
+            episode_horizon_days=days, completed_steps=days, final_truncated=training_cutoff,
             critic_reward_layout=self.critic_reward_layout, critic_output_dim=self.critic_output_dim,
             actor_value_channels=list(self.actor_value_channels),
             start_date=env.data.dates[0].isoformat(), end_date=env.data.dates[-1].isoformat(),
