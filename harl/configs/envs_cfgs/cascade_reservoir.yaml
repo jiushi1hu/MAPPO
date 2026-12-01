@@ -3,7 +3,8 @@ critic_remaining_horizon: false  # Append remaining decisions / episode length t
 partial_episode_bootstrap: false  # Bootstrap training cutoffs from the physical next day.
 head_model: storage_sensitivity  # fixed reproduces the original typical-head model
 reservoir_ids: [WDD, BHT, XLD, XJB, THR]
-flow_observation_scale: 1.0  # Multiplies normalized inflow and release features 2, 11 and 15.
+flow_normalization: baseline  # baseline or release_capacity
+flow_observation_scale: 1.0  # Features 2, 11, 15; also 3 and 16 in release_capacity mode.
 level_bounds_m:
   WDD: [945, 975]
   BHT: [765, 825]
@@ -48,3 +49,5 @@ ecological_flow_scale: 1 #生态流量
 reward_penalties:
   enabled: true
   ecological_flow_weight: 1.0
+  guaranteed_output_weight: 1.0
+  navigation_flow_weight: 1.0

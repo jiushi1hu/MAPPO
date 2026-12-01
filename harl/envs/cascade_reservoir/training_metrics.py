@@ -4,16 +4,18 @@ import json
 import numpy as np
 from harl.envs.cascade_reservoir.data_loader import IDS
 from harl.envs.cascade_reservoir.storage_accounting import storage_change_summary
-from harl.envs.cascade_reservoir.reward import PENALTY_TERMS, REWARD_AGGREGATION, REWARD_DEFINITION
+from harl.envs.cascade_reservoir.reward import PENALTY_TERMS, REWARD_AGGREGATION, REWARD_DEFINITION, service_requirement_metadata
 
 
 STEP_METRIC_FIELDS = (
     'phase', 'seed', 'episode', 'episode_step', 'date', 'training_steps',
     'reward', 'generation_reward', 'ecological_flow_penalty', 'generation_MWh',
     'ecological_flow_shortfall_m3s', 'ecological_flow_deficit_m3',
+    'guaranteed_output_penalty', 'guaranteed_output_shortfall_mw', 'guaranteed_output_deficit_mwh',
+    'navigation_flow_penalty', 'navigation_flow_shortfall_m3s', 'navigation_flow_deficit_m3',
 )
 _STEP_VALUE_FIELDS = STEP_METRIC_FIELDS[6:]
-_OPTIONAL_STEP_FIELDS = ('ecological_flow_shortfall_m3s', 'ecological_flow_deficit_m3')
+_OPTIONAL_STEP_FIELDS = ('navigation_flow_shortfall_m3s', 'navigation_flow_deficit_m3', 'ecological_flow_shortfall_m3s', 'ecological_flow_deficit_m3', 'guaranteed_output_shortfall_mw', 'guaranteed_output_deficit_mwh')
 
 
 def _step_integer(value, name, minimum=0):
@@ -62,8 +64,14 @@ def step_record(transition, *, seed, episode, episode_step, phase, training_step
                                        'generation_reward'),
         ecological_flow_penalty=_step_number(costs.get('ecological_flow', 0.),
                                              'ecological_flow_penalty'),
+        navigation_flow_penalty=_step_number(costs.get('navigation_flow', 0.), 'navigation_flow_penalty'),
+        guaranteed_output_penalty=_step_number(costs.get('guaranteed_output', 0.), 'guaranteed_output_penalty'),
         generation_MWh=_step_sum(transition['energy'], 'generation_MWh'))
     measurements = (
+        ('navigation_flow_shortfall_m3s', 'service_shortfalls', 'navigation_flow'),
+        ('navigation_flow_deficit_m3', 'service_shortfall_integrals', 'navigation_flow'),
+        ('guaranteed_output_shortfall_mw', 'service_shortfalls', 'guaranteed_output'),
+        ('guaranteed_output_deficit_mwh', 'service_shortfall_integrals', 'guaranteed_output'),
         ('ecological_flow_shortfall_m3s', 'service_shortfalls', 'ecological_flow'),
         ('ecological_flow_deficit_m3', 'service_shortfall_integrals', 'ecological_flow'),
     )
@@ -158,9 +166,10 @@ def episode_record(env, rewards, energy_by_reservoir, seed, episode, gamma,
         hard_constraint_failed=failed, hard_constraint_failure_rate=float(failed),
         hard_constraint_failure_rate_so_far=failed_episodes/float(episode),
         attempted_episodes=int(episode), failed_episodes_so_far=int(failed_episodes), failure=failure,
-        service_requirements_available=requirements is not None,
+        service_requirements_available=True,
+        ecological_flow_requirements_available=requirements is not None,
         service_shortfalls=rewards.shortfall_summary(),
-        service_requirements=None if requirements is None else requirements.metadata(),
+        service_requirements=service_requirement_metadata(env.data),
         gamma=float(gamma), gae_lambda=float(gae_lambda),
         reward_aggregation=REWARD_AGGREGATION, reward_definition=REWARD_DEFINITION,
         **env.observation_metadata(),

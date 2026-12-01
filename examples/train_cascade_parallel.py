@@ -8,7 +8,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-from harl.common.advantages import SYSTEM_NORMALIZATION_LABELS, advantage_mode
+from harl.common.artifact_manifest import sha256_file, verify_artifact_manifest
+from harl.common.advantages import learning_objective as configured_learning_objective
 from harl.envs.cascade_reservoir.episodes import episode_environment, positive_integer, training_windows
 from harl.envs.cascade_reservoir.periodic_evaluation import (
     PERIODIC_EVALUATION_DAYS, select_periodic_window)
@@ -20,6 +21,7 @@ from harl.envs.cascade_reservoir.trajectory_diagnostics import (
 from harl.envs.cascade_reservoir.daily_change_diagnostics import (
     DAILY_CHANGE_FIELDS, LEVEL_BOUND_FIELDS, STATISTICS_FIELDS, daily_change_output_paths,
     flatten_output_paths, write_daily_change_csv, write_level_change_statistics_csv)
+from harl.envs.cascade_reservoir.reward import service_requirement_metadata
 from harl.envs.cascade_reservoir.ecological_violations import (
     EcologicalViolationRecorder, write_ecological_results)
 from harl.envs.cascade_reservoir.level_ramp import (
@@ -32,14 +34,6 @@ from harl.envs.cascade_reservoir.cascade_reservoir_env import (
 
 ROOT=Path(__file__).resolve().parents[1]
 PROVENANCE_SCHEMA = 'cascade_run_provenance_v1'
-
-
-def _sha256_file(path):
-    digest = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for block in iter(lambda: stream.read(1024*1024), b''):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _canonical_digest(value):
@@ -97,7 +91,7 @@ def _artifact_entries(paths, root):
             except ValueError:
                 relative = str(candidate)
             entries.append(dict(path=relative, bytes=candidate.stat().st_size,
-                                sha256=_sha256_file(candidate)))
+                                sha256=sha256_file(candidate)))
             seen.add(candidate)
     return sorted(entries, key=lambda row: row['path'])
 
@@ -111,42 +105,6 @@ def write_artifact_manifest(path, provenance, paths, root=None):
         data_tree_sha256=provenance['data_tree_sha256'],
         artifacts=_artifact_entries(paths, root))
     _write_json_atomic(path, manifest)
-    return manifest
-
-
-def verify_artifact_manifest(path, *, replotted_trajectory=None):
-    """Reject altered, missing or foreign-run artifacts; return the manifest."""
-    path = Path(path)
-    try:
-        manifest = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError) as exc:
-        raise ValueError('Cannot read artifact manifest: '+str(exc)) from exc
-    if not isinstance(manifest, dict) or manifest.get('schema') != 'cascade_artifact_manifest_v1':
-        raise ValueError('Unsupported artifact manifest schema')
-    run_id = manifest.get('run_id')
-    if not isinstance(run_id, str) or len(run_id) != 64:
-        raise ValueError('Artifact manifest requires a run_id')
-    entries = manifest.get('artifacts')
-    if not isinstance(entries, list) or not entries:
-        raise ValueError('Artifact manifest requires a nonempty artifacts list')
-    seen = set()
-    for entry in entries:
-        if not isinstance(entry, dict):
-            raise ValueError('Every artifact manifest entry must be an object')
-        relative = entry.get('path')
-        if not isinstance(relative, str) or not relative or relative in seen:
-            raise ValueError('Artifact paths must be distinct nonempty strings')
-        seen.add(relative)
-        artifact = Path(relative)
-        artifact = artifact if artifact.is_absolute() else path.parent/artifact
-        if replotted_trajectory is not None and artifact.resolve() == replotted_trajectory:
-            continue
-        if not artifact.is_file():
-            raise ValueError('Artifact is missing: '+str(artifact))
-        if entry.get('bytes') != artifact.stat().st_size:
-            raise ValueError('Artifact size mismatch: '+str(artifact))
-        if entry.get('sha256') != _sha256_file(artifact):
-            raise ValueError('Artifact hash mismatch: '+str(artifact))
     return manifest
 
 
@@ -180,12 +138,17 @@ def plot_output_paths(episode_log=None, plot_output=None, *, held_out=True):
     return {name: path.with_name(path.stem+'_'+name+'.png') for name in categories}
 
 
-def render_figures(payload, stem, categories, plot_python, verbose_console):
-    """Render explicitly selected categories in the plotting interpreter."""
+def render_figures(payload, stem, figure_paths, plot_python):
+    """Render the requested PNGs and report their verified output paths."""
     subprocess.run([plot_python, '-B', str(ROOT/'examples/plot_cascade.py'),
-                    '--output-stem', str(stem), '--categories', *categories],
+                    '--output-stem', str(stem), '--categories', *figure_paths],
                    input=json.dumps(payload, allow_nan=False), text=True, check=True,
-                   stdout=None if verbose_console else subprocess.DEVNULL)
+                   stdout=subprocess.DEVNULL)
+    for path in figure_paths.values():
+        with path.open('rb') as stream:
+            if stream.read(8) != b'\x89PNG\r\n\x1a\n':
+                raise ValueError('Invalid PNG output: '+str(path.resolve()))
+        print('Saved figure '+str(path.resolve()), flush=True)
 
 
 def daily_change_output_directory(plot_output=None, episode_log=None):
@@ -307,18 +270,14 @@ def run_parallel_experiment(data, physical, config, args):
             any(not isinstance(key,str) or not isinstance(value,str) or not value
                 for key,value in data.hashes.items())):
         raise ValueError('Run configuration requires nonempty input data_hashes')
-    learning_objective=dict(
-        advantage_source='common_system',
-        reward_formula='0.5 * sum(local rewards) + 0.5 * global generation reward',
-        critic_reward_layout=CascadeMAPPORunner.critic_reward_layout,
-        actor_value_channels=list(CascadeMAPPORunner.actor_value_channels),
-        normalization=SYSTEM_NORMALIZATION_LABELS[advantage_mode(config['algo'])])
+    learning_objective = configured_learning_objective(config['algo'])
+    critic_dim = max(learning_objective['actor_value_channels']) + 1
     daily_limits=physical.get('use_daily_level_limits',True)
     raw_observation_dim=len(actor_observation_features(daily_limits))
     horizon=physical.get('critic_remaining_horizon',False)
     actor_architecture=dict(parameter_sharing=True,network_count=1,optimizer_count=1,
         raw_observation_dim=raw_observation_dim,network_observation_dim=raw_observation_dim,
-        identity_features='none',critic_output_dim=CascadeMAPPORunner.critic_output_dim,
+        identity_features='none',critic_output_dim=critic_dim,
         actor_observation_layout=ACTOR_OBSERVATION_LAYOUT,
         critic_state_layout=HORIZON_CRITIC_LAYOUT if horizon else CRITIC_STATE_LAYOUT,
         critic_state_size=critic_state_size(daily_limits, horizon))
@@ -337,11 +296,11 @@ def run_parallel_experiment(data, physical, config, args):
             config['train']['use_valuenorm']),
         learning_reward_architecture=dict(alpha=0.5,
             actor_reward=learning_objective['reward_formula'],
-            local_reward='own power / installed capacity - own weighted relative ecological-flow deficit; '
-                'ecological-flow costs are disabled when reward penalties are disabled',
+            local_reward='own power / installed capacity - weighted relative ecological-flow, guaranteed-output and navigation-flow deficits; '
+                'service costs are disabled when reward penalties are disabled',
             system_reward='0.5 * sum(local rewards) + 0.5 * global generation reward',
-            critic='one centralized network with one system-return output',
-            actor_advantages='one shared system-return advantage',
+            critic=('one centralized network with one system-return output' if critic_dim == 1 else 'one centralized network with five mixed-return outputs'),
+            actor_advantages=learning_objective['advantage_source'],
             advantage_normalization=learning_objective['normalization'],
             actor_temporal_weighting='uniform_rollout_rows',
             actor_objective_reduction='mean over all rollout rows; policy active masks zero forced rows',
@@ -427,8 +386,7 @@ def run_parallel_experiment(data, physical, config, args):
             statistics='mean, linearly interpolated P95, and maximum of finite |delta level|; first step excluded',
             role='observational diagnostics only; no learning reward, observation, optimizer or physical constraint change'),
         config=config,physical_config=physical,
-        service_requirements=(data.service_requirements.metadata()
-                              if data.service_requirements is not None else None),
+        service_requirements=service_requirement_metadata(data),
         data_hashes=data.hashes,
         source_code_hashes={str(path.relative_to(ROOT)):hashlib.sha256(path.read_bytes()).hexdigest() for path in sources})
     metadata['comparison_context']=comparison_context
@@ -496,6 +454,16 @@ def run_parallel_experiment(data, physical, config, args):
                     evaluations.extend(rows)
                     shortfalls = rows[0]['service_shortfalls']['ecological_flow']
                     recorder.print_summary(shortfalls['by_reservoir_active_days'])
+                    output = rows[0]['service_shortfalls']['guaranteed_output']
+                    for name, violation_days, rate, mwh in zip(rows[0]['reservoir_ids'], output['by_reservoir_days'],
+                            output['by_reservoir_violation_rate'], output['by_reservoir_deficit_energy_mwh']):
+                        frequency = 'inactive' if rate is None else format(rate, '.2%')
+                        print(f'{name} guaranteed output: {violation_days} violating days ({frequency}), {mwh:.3f} MWh deficit')
+                    navigation = rows[0]['service_shortfalls']['navigation_flow']
+                    for name, count_days, rate, volume in zip(rows[0]['reservoir_ids'], navigation['by_reservoir_days'],
+                            navigation['by_reservoir_violation_rate'], navigation['by_reservoir_deficit_volume_m3']):
+                        frequency = 'inactive' if rate is None else format(rate, '.2%')
+                        print(f'{name} navigation flow: {count_days} violating days ({frequency}), {volume:.3f} m3 deficit')
                     violation_recorders.append(recorder)
             except InfeasibleCascade as exc:
                 if artifact_manifest_path is not None:
@@ -558,7 +526,7 @@ def run_parallel_experiment(data, physical, config, args):
         if figure_paths:
             render_figures(payload,
                 args.plot_output if args.plot_output is not None else args.episode_log,
-                figure_paths, args.plot_python, verbose_console)
+                figure_paths, args.plot_python)
         if artifact_manifest_path is not None:
             generated=([args.episode_log] if args.episode_log is not None else []) + \
                 list(daily_paths.values())+flatten_output_paths(daily_change_paths_by_seed) + \

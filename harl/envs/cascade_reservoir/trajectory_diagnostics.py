@@ -11,11 +11,11 @@ from pathlib import Path
 
 import numpy as np
 
-from harl.common.advantages import advantage_mode, system_advantages
+from harl.common.advantages import advantage_mode, rollout_advantages
 from harl.envs.cascade_reservoir.data_loader import IDS
 from harl.envs.cascade_reservoir.dispatch_kernel import release_from_normalized_action
 from harl.envs.cascade_reservoir.learning_signal import critic_reward_spec
-from harl.envs.cascade_reservoir.reward import ecological_flow_shortfall
+from harl.envs.cascade_reservoir.reward import PENALTY_TERMS, ecological_flow_shortfall
 
 
 _PHYSICAL_COLUMNS = {
@@ -34,6 +34,10 @@ _PHYSICAL_COLUMNS = {
     'local_reward': 'local_rewards', 'mixed_reward': 'mixed_rewards',
 }
 _SERVICE_COLUMNS = {
+    'navigation_flow_shortfall_m3s': ('service_shortfalls', 'navigation_flow'),
+    'navigation_flow_deficit_m3': ('service_shortfall_integrals', 'navigation_flow'),
+    'guaranteed_output_shortfall_mw': ('service_shortfalls', 'guaranteed_output'),
+    'guaranteed_output_deficit_mwh': ('service_shortfall_integrals', 'guaranteed_output'),
     'ecological_flow_shortfall_m3s': ('service_shortfalls', 'ecological_flow'),
     'ecological_flow_deficit_m3': ('service_shortfall_integrals', 'ecological_flow'),
 }
@@ -48,7 +52,7 @@ TRAJECTORY_DIAGNOSTIC_FIELDS = (
     'source_years', 'episode_step', 'date', 'reservoir_id', 'value_channel',
     'collection_policy_update', 'probability_source', 'action_selection',
     *_PHYSICAL_COLUMNS,
-    'local_ecological_flow_penalty',
+    'local_ecological_flow_penalty', 'local_guaranteed_output_penalty', 'local_navigation_flow_penalty',
     *_SERVICE_COLUMNS, 'global_reward', 'system_reward', 'legacy_team_reward',
     'legacy_generation_reward', 'sampled_action_index', 'effective_action_index',
     'action_bins', 'forced_action', 'sampled_action_probability',
@@ -265,7 +269,7 @@ class TrajectoryDiagnosticsWriter:
             for column, (group, term) in _SERVICE_COLUMNS.items():
                 value = transition.get(group, {}).get(term)
                 row[column] = None if value is None else _array(value, (len(IDS),), column).copy()
-            for term in ('ecological_flow',):
+            for term in PENALTY_TERMS:
                 row['local_'+term+'_penalty'] = _array(
                     transition['local_reward_penalty_components'][term], (len(IDS),), term).copy()
             row.update({key:_number(transition.get(key, transition['reward'])
@@ -278,7 +282,7 @@ class TrajectoryDiagnosticsWriter:
         cb = runner.critic_buffer
         shape = cb.rewards.shape
         days, lanes, channels = shape
-        if (channels != 1 or days != len(self._transitions) or
+        if (channels != runner.critic_output_dim or days != len(self._transitions) or
                 lanes != len(self._batch['episode_ids']) or len(runner.actor_buffer) != len(IDS) or
                 len(runner.actor) != len(IDS)):
             raise ValueError('Trajectory captures must match a complete five-reservoir rollout')
@@ -295,7 +299,7 @@ class TrajectoryDiagnosticsWriter:
             raise ValueError('gamma must be between zero and one')
         raw = frozen['gae_targets']-frozen['prediction']
         mode = advantage_mode(runner.algo_args['algo'])
-        prepared = system_advantages(raw, mode, runner.actor_buffer)
+        prepared = rollout_advantages(raw, mode, runner.actor_buffer)
         if len(before['distributions']) != len(IDS):
             raise ValueError('One frozen collection distribution per reservoir is required')
         actors = []
@@ -344,10 +348,10 @@ class TrajectoryDiagnosticsWriter:
         thresholds = (None if requirements is None else
                       _array(requirements.ecological_flow_m3s, (len(IDS),), 'ecological thresholds'))
         spec = critic_reward_spec(runner, rewards.shape[-1])
-        captured = np.asarray([[[row['system_reward']] for row in transitions]
+        captured = np.asarray([[([row['system_reward']] if rewards.shape[-1] == 1 else row['mixed_rewards']) for row in transitions]
                                for transitions in self._transitions], dtype=np.float32)
         if not np.array_equal(rewards.astype(np.float32), captured):
-            raise ValueError('Learning rewards disagree with the captured system rewards')
+            raise ValueError('Learning rewards disagree with the captured learning rewards')
         windows = {name:{reservoir:_Summary() for reservoir in IDS}
                    for name in ('all_days', 'first_14_days', 'october_may')}
         batch = self._batch
@@ -375,7 +379,7 @@ class TrajectoryDiagnosticsWriter:
                     row.update({name:float(transition[source][i]) for name,source in _PHYSICAL_COLUMNS.items()})
                     row.update({name:None if transition[name] is None else float(transition[name][i])
                                 for name in _SERVICE_COLUMNS})
-                    for term in ('ecological_flow',):
+                    for term in PENALTY_TERMS:
                         key = 'local_'+term+'_penalty'
                         row[key] = float(transition[key][i])
                     row.update(global_reward=transition['global_reward'], system_reward=transition['system_reward'],
@@ -438,7 +442,7 @@ class TrajectoryDiagnosticsWriter:
             normalized_advantage_column='Actor input after configured preprocessing; raw in none mode',
             policy_objective_weight='policy active mask only',
             value_source='before_update snapshot in reward units before optimization and ValueNorm changes',
-            own_column_interpretation='shared system reward and value repeated for each reservoir',
+            own_column_interpretation=('shared system reward and value repeated for each reservoir' if rewards.shape[-1] == 1 else 'own mixed reward and value'),
             probability_source='collection_before_update; forced effective probability/log-probability are blank; '
                                'sampled probabilities and entropy are real policy measurements',
             ecological_action_scope='realized same-day bounds conditional on current upstream releases; '

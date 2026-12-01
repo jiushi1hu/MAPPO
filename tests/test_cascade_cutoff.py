@@ -9,6 +9,7 @@ from gym.spaces import Box
 from examples.train_cascade import ROOT, load_configuration
 from harl.common.buffers.on_policy_critic_buffer_ep import OnPolicyCriticBufferEP
 from harl.common.valuenorm import ValueNorm
+from harl.envs.cascade_reservoir.cascade_reservoir_env import actor_observations_from_components
 from harl.envs.cascade_reservoir.checkpoint import load_checkpoint, save_checkpoint
 from harl.envs.cascade_reservoir.data_loader import CascadeData
 from harl.envs.cascade_reservoir.diagnostics import before_update
@@ -24,6 +25,36 @@ class CascadeCutoffTest(unittest.TestCase):
         args, cls.physical = load_configuration()
         cls.data = CascadeData(ROOT/'data/cascade_reservoir_new', cls.physical, args['experiment'])
 
+    def test_release_capacity_normalization(self):
+        from copy import copy
+
+        data = copy(self.data)
+        data.inflow_forecast = np.array([data.release_cap * np.arange(2., 7.)])
+        data.external = np.array([data.release_cap * .5])
+        releases = data.release_cap[None, :] * .25
+        zeros = np.zeros_like(releases)
+        args = (data, None, data.vmin[None, :], releases, zeros, zeros, zeros, [0])
+        baseline = actor_observations_from_components(*args)
+        np.testing.assert_allclose(baseline[0, :, 2],
+                                   ((data.inflow_forecast-data.flow_mean)/data.flow_std)[0], rtol=1e-6)
+        scaled = actor_observations_from_components(*args, flow_observation_scale=2.,
+                                                    flow_normalization='release_capacity')[0]
+        inflows = data.external[0].copy()
+        inflows[1:] += releases[0, :-1]
+        np.testing.assert_allclose(scaled[:, 1], 2.*inflows/data.release_cap)
+        np.testing.assert_array_equal(scaled[:, 2], 2.*np.arange(2., 7.))
+        np.testing.assert_array_equal(scaled[:, 10], np.full(5, .5))
+        np.testing.assert_array_equal(scaled[:, 14], np.r_[0., scaled[:-1, 10]])
+        np.testing.assert_array_equal(scaled[:, 15], np.r_[0., scaled[:-1, 2]])
+        other = np.ones(22, dtype=bool)
+        other[[1, 2, 10, 14, 15]] = False
+        np.testing.assert_array_equal(scaled[:, other], baseline[0][:, other])
+        env = episode_environment(self.data, dict(self.physical, flow_normalization='release_capacity'), [1965], 3)
+        env.reset()
+        np.testing.assert_allclose(env.actor_observations()[:, 2],
+                                   env.data.inflow_forecast[0]/env.data.release_cap, rtol=1e-6)
+        np.testing.assert_array_equal(env.state()[:110], env.actor_observations().ravel())
+
     def test_independent_options_and_physical_successor(self):
         actions = np.arange(5)*15
         reference = episode_environment(self.data, self.physical, [1965], 4)
@@ -38,8 +69,8 @@ class CascadeCutoffTest(unittest.TestCase):
                 env = episode_environment(self.data, config, [1965], 3, training_cutoff=bootstrap)
                 for t in range(3):
                     state = env.state()
-                    self.assertEqual(state.shape, (105+int(horizon),))
-                    np.testing.assert_array_equal(state[:105], states[t])
+                    self.assertEqual(state.shape, (110+int(horizon),))
+                    np.testing.assert_array_equal(state[:110], states[t])
                     np.testing.assert_array_equal(env.actor_observations().ravel(), states[t])
                     if horizon:
                         self.assertAlmostEqual(state[-1], (3-t)/3)
@@ -48,7 +79,7 @@ class CascadeCutoffTest(unittest.TestCase):
                 self.assertFalse(obs.any())
                 self.assertEqual(infos[0]['terminated'], not bootstrap)
                 self.assertEqual(infos[0]['truncated'], bootstrap)
-                np.testing.assert_array_equal(shared[0,:105], states[3] if bootstrap else np.zeros(105))
+                np.testing.assert_array_equal(shared[0,:110], states[3] if bootstrap else np.zeros(110))
                 if horizon:
                     self.assertEqual(shared[0,-1], 0.)
 
@@ -93,7 +124,7 @@ class CascadeCutoffTest(unittest.TestCase):
         self.addCleanup(runner.close)
         runner.collect_batch(1)
         cb = runner.critic_buffer
-        self.assertEqual(cb.share_obs.shape, (5, 1, 106))
+        self.assertEqual(cb.share_obs.shape, (5, 1, 111))
         before = before_update(runner)
         report = learning_signal_report(runner, before, before['prediction'])
         self.assertEqual(report['final_truncated'], [True])

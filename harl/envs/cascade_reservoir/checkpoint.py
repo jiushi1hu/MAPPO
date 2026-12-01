@@ -32,7 +32,7 @@ from harl.models.value_function_models.v_net import VNet
 
 ROOT = Path(__file__).resolve().parents[3]
 CHECKPOINT_FORMAT = 'cascade_reservoir_inference'
-CHECKPOINT_VERSION = 3
+CHECKPOINT_VERSION = 4
 REPLAY_TRACE_FIELDS = (
     'phase', 'seed', 'policy_update', 'episode_step', 'date', 'reservoir',
     'policy_action_index', 'command_action_index', 'effective_action_index',
@@ -48,6 +48,8 @@ REPLAY_TRACE_FIELDS = (
     'next_state_level_lower_m', 'next_state_level_upper_m', 'balance_residual_m3',
     'local_generation_reward', 'local_reward_penalty', 'local_reward', 'global_reward',
     'mixed_reward', 'system_reward', 'legacy_team_reward',
+    'navigation_flow_shortfall_m3s', 'navigation_flow_deficit_m3',
+    'guaranteed_output_shortfall_mw', 'guaranteed_output_deficit_mwh',
     'ecological_flow_shortfall_m3s', 'ecological_flow_deficit_m3',
     'critic_reward_layout', 'value_channel', 'value_basis', 'learning_reward',
     'value', 'next_value', 'td_residual', 'realized_learning_reward_to_go',
@@ -168,7 +170,7 @@ def save_round_actor(runner):
     actor = runner.actor[0].actor
     if any(agent.actor is not actor for agent in runner.actor):
         raise ValueError('Round actor capture expects a shared cascade actor')
-    metadata = dict(format='cascade_round_actor_v1', seed=int(runner.seed),
+    metadata = dict(format='cascade_round_actor_v2', observation=runner.envs[0].observation_metadata(), seed=int(runner.seed),
                     policy_update=int(runner.update_count), training_steps=int(runner.training_steps),
                     run_id=runner.run_id, action_bins=runner.action_bins,
                     model=_plain(runner.algo_args['model']), reservoir_ids=list(IDS))
@@ -231,9 +233,9 @@ def save_checkpoint(runner, path):
         metadata.update(actor_parameter_sharing=True,
                         actor_identity_features='none',
                         actor_observation_dim=raw_dim, raw_actor_observation_dim=raw_dim)
-    metadata['actor_advantage_estimator'] = (
-        'common_system_gae' if runner.algo_args['algo'].get('use_gae', True)
-        else 'common_system_discounted_return')
+    source = 'common_system' if runner.critic_output_dim == 1 else 'per_reservoir_mixed'
+    estimator = 'gae' if runner.algo_args['algo'].get('use_gae', True) else 'discounted_return'
+    metadata['actor_advantage_estimator'] = f'{source}_{estimator}'
     payload = dict(format=CHECKPOINT_FORMAT, version=CHECKPOINT_VERSION,
         metadata=metadata, metadata_sha256=_digest(metadata), actors=actor_states,
         critic=critic_state, value_normalizer=normalizer_state)
@@ -278,6 +280,8 @@ def load_checkpoint(path, data_root=None):
     payload = torch.load(Path(path), **kwargs)
     if not isinstance(payload, dict) or payload.get('format') != CHECKPOINT_FORMAT:
         raise ValueError('Unsupported cascade inference checkpoint format/version')
+    if payload.get('version') == 3:
+        raise ValueError('Version 3 uses observations without guaranteed output; replay with its original revision')
     if payload.get('version') == 2:
         raise ValueError('Version 2 checkpoints require the source revision that created them '
                          'due to the observation layout change')
@@ -290,11 +294,7 @@ def load_checkpoint(path, data_root=None):
         settings = metadata['settings']
         if _digest(settings) != metadata['settings_sha256']:
             raise ValueError('Checkpoint effective settings hash mismatch')
-        # The pre-horizon scalar checkpoint has the same default inference contract.
-        legacy_scalar = (_digest(metadata['source_hashes']) ==
-            '968c442c856499efe169b0476fdb89839f5945568ded23413f79ff2a1dff438a' and
-            not any(settings['physical'].get(key) for key in ('critic_remaining_horizon', 'partial_episode_bootstrap')))
-        if metadata['source_hashes'] != _source_hashes() and not legacy_scalar:
+        if metadata['source_hashes'] != _source_hashes():
             raise ValueError('Checkpoint implementation source/config hash mismatch')
         if metadata['reservoir_ids'] != list(IDS):
             raise ValueError('Checkpoint reservoir IDs disagree with the five-reservoir cascade')
@@ -547,6 +547,10 @@ class FrozenCascadePolicy:
                     legacy_team_value=float(values[-1]) if legacy_value else None,
                     realized_mixed_reward_to_go=0.,
                     realized_legacy_team_reward_to_go=0.,
+                    navigation_flow_shortfall_m3s=float(shortfalls['navigation_flow'][i]),
+                    navigation_flow_deficit_m3=float(integrals['navigation_flow'][i]),
+                    guaranteed_output_shortfall_mw=float(shortfalls['guaranteed_output'][i]),
+                    guaranteed_output_deficit_mwh=float(integrals['guaranteed_output'][i]),
                     ecological_flow_shortfall_m3s=None if shortfalls is None else float(shortfalls['ecological_flow'][i]),
                     ecological_flow_deficit_m3=None if integrals is None else float(integrals['ecological_flow'][i]))
                 requirements = env.operation_reward.requirements

@@ -1,17 +1,24 @@
 """Training-only learning-signal measurements on complete multi-year episodes."""
 import numpy as np
-from harl.common.advantages import advantage_mode, system_advantages
+from harl.common.advantages import advantage_mode, rollout_advantages
 
 
 def critic_reward_spec(runner, channels):
-    """Describe the shared system value used by every actor row."""
+    """Map each reservoir to the critic channel used for learning."""
+    if runner.critic_reward_layout == 'mixed_by_reservoir':
+        mapping = tuple(range(runner.num_agents))
+        if channels != runner.num_agents or tuple(runner.actor_value_channels) != mapping:
+            raise ValueError('Expected one mixed-return channel per reservoir')
+        return dict(layout=runner.critic_reward_layout, actor_channels=mapping,
+                    actor_reward_sources=('mixed_reward',)*channels, actor_value_bases=('own_mixed_return',)*channels,
+                    fitted_reward_basis='mixed_by_reservoir', legacy_value_available=False)
     mapping = (0,) * runner.num_agents
     if channels != 1 or tuple(runner.actor_value_channels) != mapping:
         raise ValueError('Expected one shared system-return value channel')
     return dict(layout=runner.critic_reward_layout, actor_channels=mapping,
         actor_reward_sources=('system_reward',)*runner.num_agents,
         actor_value_bases=('system_return',)*runner.num_agents,
-        fit_channel=0, fitted_reward_basis='system_reward', legacy_value_available=False)
+        fitted_reward_basis='system_reward', legacy_value_available=False)
 
 
 def signal_statistics(values):
@@ -52,7 +59,7 @@ def learning_signal_report(runner, before, post_prediction):
     cb = runner.critic_buffer
     shape = cb.rewards.shape
     if (len(shape) != 3 or shape[0] < 1 or shape[1] < 1 or
-            shape[2] != 1):
+            shape[2] != runner.critic_output_dim):
         raise ValueError('Learning-signal diagnostics require complete cascade trajectories')
     spec = critic_reward_spec(runner, shape[2])
     signals = (before['mc'], before['prediction'], before['gae_targets'], post_prediction)
@@ -85,7 +92,7 @@ def learning_signal_report(runner, before, post_prediction):
     raw_advantage = targets-old_prediction
     mc_advantage = mc-old_prediction
     mode = advantage_mode(runner.algo_args['algo'])
-    prepared = system_advantages(raw_advantage, mode, runner.actor_buffer)
+    prepared = rollout_advantages(raw_advantage, mode, runner.actor_buffer)
     actors = []
     for i, (actor, buffer) in enumerate(zip(runner.actor, runner.actor_buffer)):
         active = buffer.active_masks[:-1] > 0.
@@ -122,7 +129,7 @@ def learning_signal_report(runner, before, post_prediction):
             critic_mc_pre=_fit(mc[..., own], old_prediction[..., own]),
             critic_mc_post=_fit(mc[..., own], post_prediction[..., own]),
             controllable_rows=int(active.sum()), objective_rows=int(objective.sum()),
-            normalization_scope={'all_rows': 'common_rollout_rows', 'active_rows': 'any_controllable_reservoir_rows',
+            normalization_scope={'all_rows': 'common_rollout_rows', 'active_rows': ('any_controllable_reservoir_rows' if shape[2] == 1 else 'own_controllable_rows'),
                                  'none': 'none'}[mode],
             actor_advantage_estimator='gae' if cb.use_gae else 'discounted_return',
             raw_advantage=comparison['gae'], training_advantage=signal_statistics(training_advantage[objective]),
@@ -131,20 +138,19 @@ def learning_signal_report(runner, before, post_prediction):
             weighted_training_advantage_mean=(float(np.sum(
                 weights[objective].astype(np.float64)*training_advantage[objective])/weight_sum)
                 if weight_sum > 0. else None)))
-    fitted = slice(spec['fit_channel'], spec['fit_channel']+1)
     per_episode = []
     for lane, (window, start, end) in enumerate(zip(windows, starts, ends)):
-        rows = (slice(start, end), slice(lane, lane+1), fitted)
+        rows = (slice(start, end), slice(lane, lane+1))
         entry = dict(window_start_year=int(window), source_years=list(source_years[lane]),
             episode_days=int(end-start), critic_fitted_reward_basis=spec['fitted_reward_basis'],
-            realized_fitted_return_reward_units=float(mc[start, lane, spec['fit_channel']]),
-            gae_start_target=float(targets[start, lane, spec['fit_channel']]),
-            pre_value_start=float(old_prediction[start, lane, spec['fit_channel']]),
+            realized_fitted_return_reward_units=float(mc[start, lane].mean()),
+            gae_start_target=float(targets[start, lane].mean()),
+            pre_value_start=float(old_prediction[start, lane].mean()),
             critic_mc_pre=_fit(mc[rows], old_prediction[rows]),
             critic_mc_post=_fit(mc[rows], post_prediction[rows]),
             gae_target_vs_mc=_fit(mc[rows], targets[rows]),
             advantages=_advantage_comparison(raw_advantage[rows], mc_advantage[rows]))
-        entry['episode_reward'] = float(mc[start, lane, spec['fit_channel']])
+        entry['episode_reward'] = float(mc[start, lane].mean())
         per_episode.append(entry)
     unique, counts = np.unique(np.asarray(windows, dtype=int), return_counts=True)
     frequencies = counts.astype(np.float64)/len(windows)
@@ -164,10 +170,10 @@ def learning_signal_report(runner, before, post_prediction):
             window_diversity_effective_count=float(1./np.square(frequencies).sum()),
             diversity_definition='inverse concentration of sampled-window frequencies; not statistical sample size',
             episode_lengths=lengths, trajectory_return_statistics=signal_statistics(
-                [mc[start, lane, spec['fit_channel']] for lane, start in enumerate(starts)])),
+                [mc[start, lane].mean() for lane, start in enumerate(starts)])),
         critic_output_layout=spec['layout'], critic_fitted_reward_basis=spec['fitted_reward_basis'],
         actor_value_channels=list(spec['actor_channels']),
         legacy_team_value_available=spec['legacy_value_available'],
-        gae_target_vs_mc=_fit(mc[..., fitted], targets[..., fitted]),
-        advantages=_advantage_comparison(raw_advantage[..., fitted], mc_advantage[..., fitted]),
+        gae_target_vs_mc=_fit(mc, targets),
+        advantages=_advantage_comparison(raw_advantage, mc_advantage),
         actors=actors, per_episode=per_episode)

@@ -3,6 +3,8 @@ import json
 import numpy as np
 import torch
 
+from harl.envs.cascade_reservoir.reward import PENALTY_TERMS
+
 
 def require_finite(name, value):
     if not np.isfinite(value).all():
@@ -105,9 +107,8 @@ def after_update(runner, before):
     cb = runner.critic_buffer
     from harl.envs.cascade_reservoir.learning_signal import critic_reward_spec, learning_signal_report
     spec = critic_reward_spec(runner, cb.rewards.shape[-1])
-    fitted = slice(spec['fit_channel'], spec['fit_channel']+1)
-    mc_start = float(before['mc'][0,:,spec['fit_channel']].mean())
-    prediction_start = float(before['prediction'][0,:,spec['fit_channel']].mean())
+    mc_start = float(before['mc'][0].mean())
+    prediction_start = float(before['prediction'][0].mean())
     accounting_reward = float(runner.last_reward_metrics.get('episode_reward', mc_start))
     prediction = runner.critic.get_values(
         cb.share_obs[:-1].reshape(-1, cb.share_obs.shape[-1]))
@@ -130,14 +131,14 @@ def after_update(runner, before):
         episode_penalty=runner.last_reward_metrics['episode_penalty'],
         episode_generation_reward=runner.last_reward_metrics['episode_generation_reward'],
         episode_penalty_components={key:runner.last_reward_metrics['episode_penalty_'+key]
-            for key in ('ecological_flow',)},
+            for key in PENALTY_TERMS},
         episode_reward=accounting_reward,
         discounted_episode_reward=accounting_reward,
         episode_energy_TWh=runner.last_rollout['episode_energy_TWh'],
         critic_update=parameter_update(runner.critic.critic, before['critic_parameters']),
-        critic_mc_pre=fit_metrics(before['mc'][..., fitted], before['prediction'][..., fitted]),
-        critic_mc_post=fit_metrics(before['mc'][..., fitted], prediction[..., fitted]),
-        critic_gae_post=fit_metrics(cb.returns[:-1, :, fitted], prediction[..., fitted]),
+        critic_mc_pre=fit_metrics(before['mc'], before['prediction']),
+        critic_mc_post=fit_metrics(before['mc'], prediction),
+        critic_gae_post=fit_metrics(cb.returns[:-1], prediction),
         actors=[])
     result['learning_signal'] = learning_signal_report(runner, before, prediction)
     for i,(actor,buffer,old) in enumerate(zip(runner.actor, runner.actor_buffer,before['distributions'])):

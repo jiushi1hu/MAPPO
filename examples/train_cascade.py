@@ -46,13 +46,17 @@ def main(argv=None):
                         help='Exactly five held-out years; the other 55 years are used for training')
     parser.add_argument('--seeds',nargs='+',type=int)
     parser.add_argument('--action-distribution', choices=tuple(ACTION_HEADS))
+    parser.add_argument('--critic_mode', choices=('global', 'per_reservoir'),
+                        help='Centralized value for system return (default) or five reservoir mixed returns')
     parser.add_argument('--action-bins',type=int,help='Discrete actions per reservoir (default: 100)')
+    parser.add_argument('--flow-normalization', choices=('baseline', 'release_capacity'),
+                        help='Use baseline forecast Z-scores or scale forecasts by source release capacity')
     parser.add_argument('--flow-observation-scale', type=float,
-                        help='Multiplier for capacity-normalized Actor features 2, 11 and 15 (default: 1)')
+                        help='Common capacity multiplier (default: 1); also applies to forecasts in release_capacity mode')
     parser.add_argument('--gamma',type=float,help='Discount factor in [0,1]; 1 gives undiscounted episode return')
     parser.add_argument('--gae-lambda',type=float,help='GAE trace parameter in [0,1]')
     parser.add_argument('--advantage-normalization', choices=tuple(NORMALIZATION_LABELS),
-                        help='Rows used to standardize the common system advantage (default: all_rows)')
+                        help='Rows used to standardize each critic advantage channel (default: all_rows)')
     parser.add_argument('--critic-remaining-horizon', action='store_true',
                         help='Append remaining episode days / episode length to the Critic input')
     parser.add_argument('--partial-episode-bootstrap', action='store_true',
@@ -126,6 +130,10 @@ def main(argv=None):
     if args.evaluation_years is not None:
         exp['evaluation_years'] = args.evaluation_years
         exp.pop('evaluation_labels',None)
+    if args.critic_mode is not None:
+        algo['critic_mode'] = args.critic_mode
+    if args.flow_normalization is not None:
+        physical['flow_normalization'] = args.flow_normalization
     if args.action_distribution is not None:
         model['action_distribution'] = args.action_distribution
     if args.action_bins is not None:

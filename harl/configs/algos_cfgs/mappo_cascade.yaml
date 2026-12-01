@@ -8,9 +8,9 @@ train:
   use_linear_lr_decay: false
   use_proper_time_limits: true
 model:
-  # Every actor uses the same 21-feature local/upstream/downstream/system
+  # Every actor uses the same 22-feature local/upstream/downstream/system
   # layout. The centralized critic receives the five observations concatenated
-  # in WDD/BHT/XLD/XJB/THR order (105 features).
+  # in WDD/BHT/XLD/XJB/THR order (110 features).
   # Flattened encoder [64, 128, 256] + one 256-unit hidden head.
   # Actors and the critic build separate MLPs with this same layout.
   hidden_sizes: [64, 128, 256, 256]
@@ -25,10 +25,11 @@ model:
   action_distribution: categorical
   action_bins: 100
 algo:
+  critic_mode: global  # global or per_reservoir
   gamma: 0.995  # Discount for GAE, critic returns and return accounting; actor rows have no extra time weight.
   gae_lambda: 0.95
   share_param: true
-  ppo_epoch: 5
+  ppo_epoch: 10
   critic_epoch: 5
   actor_num_mini_batch: 1  # Keep every row of the 1825 x 6 rollout.
   critic_num_mini_batch: 1
@@ -38,11 +39,11 @@ algo:
   huber_delta: 10.0
   value_loss_coef: 0.6 #原来1
   use_max_grad_norm: true
-  max_grad_norm: 10 #原来0.5
+  max_grad_norm: 0.5
   use_gae: true
   use_policy_active_masks: true
   action_aggregation: prod
-  entropy_coef: 0.016 #原来0.001
+  entropy_coef: 0.01 #原来是0.001
   advantage_normalization: all_rows  # all_rows, active_rows, or none
 experiment:
   collection_mode: five_year_parallel

@@ -78,12 +78,17 @@ def episode_constraint_status(*, completed, physical_feasible, service_shortfall
         measured = service_shortfalls.get('ecological_flow')
         if isinstance(measured, dict) and measured.get('active_reservoir_days', 0) > 0:
             ecology = measured['reservoir_day_count'] == 0
+    navigation = (service_shortfalls or {}).get('navigation_flow', {})
+    navigation_compliant = (navigation['reservoir_day_count'] == 0
+                            if completed and navigation.get('active_reservoir_days') else None)
+    output = (service_shortfalls or {}).get('guaranteed_output', {})
+    output_compliant = (output['reservoir_day_count'] == 0 if completed and output.get('active_reservoir_days') else None)
     required = False if not completed or physical_feasible is False else (
         None if physical_feasible is None else True)
     return dict(completed=bool(completed), physical_feasible=physical_feasible,
-        ecological_compliant=ecology, required_constraints_met=required,
+        ecological_compliant=ecology, guaranteed_output_compliant=output_compliant, navigation_flow_compliant=navigation_compliant, required_constraints_met=required,
         feasible=physical_feasible, feasible_definition='physical-only alias of physical_feasible',
-        constraint_status_definition='required constraints: completed physical operation; ecological flow remains a soft service objective')
+        constraint_status_definition='required constraints: completed physical operation; ecological flow, navigation flow and guaranteed output are soft service objectives')
 
 
 class DailyLimitMetrics:
@@ -135,6 +140,8 @@ def _attach_evaluation_progress(error, env, rewards, energy):
             system_evaluator_return=totals['episode_system_reward'],
             global_evaluator_return=totals['episode_global_reward'],
             generation_MWh=float(energy), generation_TWh=float(energy/1e6),
+            navigation_flow_penalty=totals['episode_penalty_navigation_flow'],
+            guaranteed_output_penalty=totals['episode_penalty_guaranteed_output'],
             ecological_flow_penalty=totals['episode_penalty_ecological_flow']))
     error.evaluation_progress.update(storage_change_summary(env.initial_storage, env.storage))
     error.evaluation_progress['conflicts'] = [dict(value)

@@ -1,5 +1,5 @@
 """MAPPO updates on a common, frozen cascade rollout."""
-from harl.common.advantages import advantage_mode, system_advantages
+from harl.common.advantages import advantage_mode, rollout_advantages
 from harl.runners.on_policy_base_runner import OnPolicyBaseRunner
 
 
@@ -7,14 +7,14 @@ class OnPolicyMARunner(OnPolicyBaseRunner):
     """Update shared or independent MAPPO policies."""
 
     def train(self):
-        """Use common system-return advantages and a fixed-scale critic update."""
+        """Use the configured actor advantage channels and a fixed-scale critic update."""
         if self.value_normalizer is not None:
             advantages = self.critic_buffer.returns[:-1] - self.value_normalizer.denormalize(
                 self.critic_buffer.value_preds[:-1])
         else:
             advantages = self.critic_buffer.returns[:-1] - self.critic_buffer.value_preds[:-1]
-        advantages = system_advantages(advantages, advantage_mode(self.algo_args['algo']), self.actor_buffer)
-        common_advantages = [advantages] * self.num_agents
+        advantages = rollout_advantages(advantages, advantage_mode(self.algo_args['algo']), self.actor_buffer)
+        actor_advantages = [advantages[..., channel:channel+1] for channel in self.actor_value_channels]
         options = {'diagnostics': True} if getattr(self, 'diagnostics_enabled', False) else {}
 
         actor_train_infos = []
@@ -24,7 +24,7 @@ class OnPolicyMARunner(OnPolicyBaseRunner):
                 raise ValueError('Shared MAPPO requires agent views of one common policy core')
             # All five reservoir views enter ONE joint dataset and ONE
             # optimizer lifecycle. Do not call each agent view's train method.
-            shared_info = core.share_param_train(self.actor_buffer, common_advantages,
+            shared_info = core.share_param_train(self.actor_buffer, actor_advantages,
                                                 self.num_agents, 'EP', advantages_normalized=True, **options)
             # Existing logs expect five actor rows. These are repeated shared
             # update statistics, not five separate optimizer-step counts.
@@ -36,10 +36,10 @@ class OnPolicyMARunner(OnPolicyBaseRunner):
             # callers; every optimizer still uses frozen rollout probabilities.
             for agent_id in range(self.num_agents):
                 info = self.actor[agent_id].train(self.actor_buffer[agent_id],
-                                                common_advantages[agent_id], 'EP', advantages_normalized=True, **options)
+                                                actor_advantages[agent_id], 'EP', advantages_normalized=True, **options)
                 actor_train_infos.append(info)
 
-        # Common advantages and actor updates use the rollout's original moments.
+        # Rollout advantages and actor updates use the rollout's original moments.
         # Update each value channel once from all rollout returns, then
         # retain that scale for every critic epoch and minibatch.
         critic_train_info = self.critic.train(

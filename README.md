@@ -70,7 +70,7 @@ projection, seasonal refill budget or terminal-deviation reward. Storage is
 always calculated from executed flows. Episode boundaries still stop value
 bootstrapping; this is independent of reservoir inventory requirements.
 
-Actor observations use one fixed 21-feature layout for all five reservoirs. The
+Actor observations use one fixed 22-feature layout for all five reservoirs. The
 first 13 local features are normalized current water level; actual total inflow
 (external or incremental inflow plus the previous day's executed upstream
 release) divided by release capacity; the supplied issued next-seven-day mean
@@ -81,15 +81,15 @@ remaining regulation-capacity ratio; previous actual total release, turbine
 release and power, each divided by its capacity. The next three features are the
 immediate upstream reservoir's water level, actual release and issued forecast; WDD uses
 `[0, 0, 0]`. The next two are the immediate downstream reservoir's water level
-and remaining regulation-capacity ratio; THR uses `[0, 1]`. The final three are
+and remaining regulation-capacity ratio; THR uses `[0, 1]`. Features 19–21 are
 total storage divided by combined normal storage, total realized power divided by
 total installed capacity, and a flood-season indicator equal to 1 from June 1
-through September 30 and 0 otherwise.
+through September 30 and 0 otherwise. Feature 22 is the known guaranteed MW divided by installed MW.
 
 Forecasts are read from the supplied file, including at nonconsecutive held-out
 year joins; they are not recomputed from future actual inflows. The centralized
 critic receives the five observations concatenated in WDD/BHT/XLD/XJB/THR order,
-for 105 input features. Version 3 checkpoints record this actor and critic
+for 110 input features. Version 4 checkpoints record this actor and critic
 layout. Replay of earlier checkpoints requires the source revision that saved
 them.
 
@@ -136,7 +136,7 @@ Generation uses turbine flow, installed capacity and net head. The default
 supplied slope/offset assumptions; this is a sensitivity model. `--head-model
 fixed` selects typical constant heads.
 
-## Ecological flow and rewards
+## Ecological flow, guaranteed output, navigation flow and rewards
 
 `reservoir_service_requirements.csv` supplies only `ecological_flow_m3s`, in
 WDD/BHT/XLD/XJB/THR order. The requirement applies to total reservoir release,
@@ -146,21 +146,28 @@ effective thresholds and input hash. Ecological compliance is a soft objective;
 it does not replace commands or impose a hard release floor.
 
 ```text
+relative_output_deficit_i = max(guaranteed_MW_i - executed_MW_i, 0) / guaranteed_MW_i
 relative_flow_deficit_i = max(threshold_i - release_i, 0) / threshold_i
 local_i = power_i / installed_capacity_i
           - ecological_flow_weight * relative_flow_deficit_i
+          - guaranteed_output_weight * relative_output_deficit_i
+          - navigation_flow_weight * relative_navigation_deficit_i
 global = sum(power_i) / sum(installed_capacity_i)
 mixed_i = 0.5 * local_i + 0.5 * global
 system = 0.5 * sum(local_i) + 0.5 * global
 ```
 
+`guaranteed-output.csv` supplies one daily mean power requirement in MW per reservoir ID. Deficit energy in MWh equals the power shortfall times the timestep in hours.
+
+`navigation-flow.csv` maps `reservoir_idx` to a daily minimum total release in m³/s. Navigation uses the same relative deficit formula as ecological flow, with its own threshold and weight. Daily navigation deficit volume equals the flow shortfall times 86,400 seconds. Each service counts violations separately over its active reservoir-days.
+
 The deficit is zero for inactive thresholds and tolerance-filtered for numerical
 roundoff. Local penalties use each reservoir's own relative deficit. The global
 term measures generation only and enters system accounting once. The legacy
-team metric is normalized total generation minus the mean ecological deficit
-over the fixed active reservoir set. It remains separate from the learning
+team metric is normalized total generation minus the sum of separately weighted mean relative deficits
+over each service’s active reservoir set. It remains separate from the learning
 reward and from the sum of mixed rewards. `--no-reward-penalties` selects a
-generation-only objective while physical ecological counts remain observable.
+generation-only objective while all service violation counts remain observable.
 
 ## MAPPO training
 
@@ -173,7 +180,7 @@ the fixed horizon need not end on December 31.
 
 MAPPO uses one shared actor and optimizer. Each reservoir provides a local
 observation with the same feature layout. The centralized critic receives all
-five observations (105 features) and predicts one scalar system return. Each
+five observations (110 features) and predicts one scalar system return. Each
 rollout transition contributes one system reward and one GAE advantage. The
 default normalizes that advantage across days and rollout lanes before the
 five reservoir observations are pooled for the shared actor update. The

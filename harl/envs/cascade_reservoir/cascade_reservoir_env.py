@@ -11,9 +11,9 @@ from harl.envs.cascade_reservoir.episodes import (
 from harl.envs.cascade_reservoir.level_ramp import (
     RAMP_LEVEL_TOLERANCE_M, daily_level_ramp_limits)
 
-ACTOR_OBSERVATION_LAYOUT = 'cascade_local_upstream_downstream_system_v8'
-CRITIC_STATE_LAYOUT = 'concatenated_five_actor_observations_v2'
-HORIZON_CRITIC_LAYOUT = 'concatenated_five_actor_observations_with_remaining_horizon_v1'
+ACTOR_OBSERVATION_LAYOUT = 'cascade_local_upstream_downstream_system_v9'
+CRITIC_STATE_LAYOUT = 'concatenated_five_actor_observations_v3'
+HORIZON_CRITIC_LAYOUT = 'concatenated_five_actor_observations_with_remaining_horizon_v2'
 
 # The order is a public data contract. Keep it identical for every reservoir.
 ACTOR_OBSERVATION_FEATURES = (
@@ -38,13 +38,19 @@ ACTOR_OBSERVATION_FEATURES = (
     'total_storage_fraction_of_combined_normal_storage',
     'total_power_fraction_of_total_installed_capacity',
     'flood_season_indicator',
+    'guaranteed_output_fraction_of_installed_capacity',
 )
 ACTOR_OBSERVATION_SIZE = len(ACTOR_OBSERVATION_FEATURES)
 CRITIC_STATE_SIZE = len(IDS) * ACTOR_OBSERVATION_SIZE
 
 
-def actor_observation_features(use_daily_level_limits=None):
-    """Return the fixed 21-feature layout for either daily-limit setting."""
+def actor_observation_features(use_daily_level_limits=None, flow_normalization="baseline"):
+    """Return the fixed 22-feature layout for either daily-limit setting."""
+    if flow_normalization == "release_capacity":
+        return tuple(name.replace("_standardized", "_fraction_of_release_capacity")
+                     for name in ACTOR_OBSERVATION_FEATURES)
+    if flow_normalization != "baseline":
+        raise ValueError("Unknown flow observation normalization: "+str(flow_normalization))
     return ACTOR_OBSERVATION_FEATURES
 
 
@@ -66,14 +72,15 @@ def _level_curve(data, storage):
 
 
 def actor_observations_from_components(data, level_limits, storage, previous_release,
-        previous_requested_action, previous_power, previous_turbine, index, *, flow_observation_scale=1.):
-    """Build the 21-feature layout from decision-time components.
+        previous_requested_action, previous_power, previous_turbine, index, *, flow_observation_scale=1.,
+        flow_normalization="baseline"):
+    """Build the 22-feature layout from decision-time components.
 
     ``actual_total_inflow`` is the physically available inflow at the decision
     instant: external/incremental inflow plus the previous day's executed
     upstream release. The current upstream release is not known yet. The
     forecast is the supplied issued forecast of local incremental inflow and is
-    standardized with training-year actual-inflow statistics, never recomputed
+    scaled by the selected mode, never recomputed
     from future observations. Levels use the configured operating-level range;
     flows use release/turbine capacity; power uses installed capacity.
     """
@@ -99,7 +106,12 @@ def actor_observations_from_components(data, level_limits, storage, previous_rel
         raise ValueError('Observation forcing arrays must match storage rows')
     total_inflow = external.copy()
     total_inflow[:, 1:] += previous_release[:, :-1]
-    forecast_standardized = (forecast-data.flow_mean)/data.flow_std
+    if flow_normalization == "baseline":
+        forecast_feature = (forecast-data.flow_mean)/data.flow_std
+    elif flow_normalization == "release_capacity":
+        forecast_feature = (forecast/data.release_cap) * flow_observation_scale
+    else:
+        raise ValueError("Unknown flow observation normalization: "+str(flow_normalization))
 
     storage_span = data.vmax-data.vmin
     level_min, level_max = data.levels(data.vmin), data.levels(data.vmax)
@@ -131,7 +143,7 @@ def actor_observations_from_components(data, level_limits, storage, previous_rel
     for i in range(len(IDS)):
         observations[:, i, 0] = (levels[:, i]-level_min[i])/level_span[i]
         observations[:, i, 1] = (total_inflow[:, i]/data.release_cap[i]) * flow_observation_scale
-        observations[:, i, 2] = forecast_standardized[:, i]
+        observations[:, i, 2] = forecast_feature[:, i]
         observations[:, i, 3] = np.sin(phases)
         observations[:, i, 4] = np.cos(phases)
         observations[:, i, 5] = (next_upper[:, i]-level_min[i])/level_span[i]
@@ -145,7 +157,7 @@ def actor_observations_from_components(data, level_limits, storage, previous_rel
         if i:
             observations[:, i, 13] = (levels[:, i-1]-level_min[i-1])/level_span[i-1]
             observations[:, i, 14] = release_fraction[:, i-1]
-            observations[:, i, 15] = forecast_standardized[:, i-1]
+            observations[:, i, 15] = forecast_feature[:, i-1]
         if i < len(IDS)-1:
             observations[:, i, 16] = (levels[:, i+1]-level_min[i+1])/level_span[i+1]
             observations[:, i, 17] = remaining_ratio[:, i+1]
@@ -154,6 +166,7 @@ def actor_observations_from_components(data, level_limits, storage, previous_rel
         observations[:, i, 18] = system_storage
         observations[:, i, 19] = system_power
         observations[:, i, 20] = flood
+        observations[:, i, 21] = data.guaranteed_output_mw[i]/data.power_cap[i]
     observations = observations.astype(np.float32)
     if not np.isfinite(observations).all():
         raise FloatingPointError('Non-finite reservoir actor observations')
@@ -173,10 +186,13 @@ class CascadeReservoirEnv:
                     critic_input_layout=('concatenated_actor_observations_WDD_BHT_XLD_XJB_THR' +
                                         ('_then_remaining_horizon_fraction' if self.remaining_horizon else '')),
                     feature_normalization=dict(
+                        flow_normalization=self.flow_normalization,
                         flow_observation_scale=self.flow_observation_scale,
                         water_level='(level - operating_level_min) / operating_level_span',
                         total_inflow='actual available total inflow / release capacity',
-                        forecast='issued next-7-day mean incremental inflow, training-year standardized',
+                        forecast=('issued next-7-day mean incremental inflow, training-year standardized'
+                                  if self.flow_normalization == 'baseline' else
+                                  'flow_observation_scale * issued forecast / source release capacity'),
                         release='actual total release / release capacity',
                         turbine='actual turbine release / turbine capacity',
                         power='actual power / installed capacity',
@@ -200,6 +216,7 @@ class CascadeReservoirEnv:
             raise ValueError('Critic remaining horizon and partial episode bootstrap settings must be boolean')
         if self.remaining_horizon:
             self.critic_state_layout = HORIZON_CRITIC_LAYOUT
+        self.flow_normalization = config.get('flow_normalization', 'baseline')
         self.flow_observation_scale = validate_service_scale(
             config.get('flow_observation_scale', 1.), 'flow_observation_scale')
         self.physics = ReservoirPhysics(data, config)
@@ -227,7 +244,7 @@ class CascadeReservoirEnv:
         self._level_span = self._level_max-self._level_min
         if (self._storage_span <= 0.).any() or (self._level_span <= 0.).any():
             raise ValueError('Operating storage and water-level ranges must be positive')
-        self.observation_features = actor_observation_features(self.use_daily_level_limits)
+        self.observation_features = actor_observation_features(self.use_daily_level_limits, self.flow_normalization)
         self.observation_size = len(self.observation_features)
         self.state_size = critic_state_size(self.use_daily_level_limits, self.remaining_horizon)
         self.observation_space = [Box(-np.inf, np.inf, (self.observation_size,), dtype=np.float32) for _ in range(5)]
@@ -370,7 +387,8 @@ class CascadeReservoirEnv:
         return actor_observations_from_components(data, limits,
             self.storage[None], self.previous_release[None],
             self.previous_requested_action[None], self.previous_power[None], self.previous_turbine[None],
-            np.asarray([index], dtype=np.int64), flow_observation_scale=self.flow_observation_scale)[0]
+            np.asarray([index], dtype=np.int64), flow_observation_scale=self.flow_observation_scale,
+            flow_normalization=self.flow_normalization)[0]
 
     def _observations(self):
         state = np.repeat(self.state()[None,:],5,axis=0)

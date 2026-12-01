@@ -1,30 +1,43 @@
 """Reservoir-specific learning rewards and preserved team reward accounting."""
 import numpy as np
-from harl.envs.cascade_reservoir.data_loader import IDS
+from harl.envs.cascade_reservoir.data_loader import GUARANTEED_OUTPUT_FILE, IDS, NAVIGATION_FLOW_FILE
 
-PENALTY_TERMS = ('ecological_flow',)
-REWARD_DEFINITION = 'generation_minus_mean_ecological_shortfall_v2'
+PENALTY_TERMS = ('ecological_flow', 'guaranteed_output', 'navigation_flow')
+REWARD_DEFINITION = 'generation_minus_mean_service_shortfalls_v4'
 LOCAL_GLOBAL_ALPHA = 0.5
-ACTOR_REWARD_DEFINITION = 'half_local_ecological_reward_plus_half_global_generation_v3'
-SYSTEM_REWARD_DEFINITION = 'half_sum_local_ecological_rewards_plus_half_global_generation_v3'
-SHORTFALL_UNITS = dict(ecological_flow='m3/s')
-INTEGRAL_FIELDS = dict(ecological_flow='deficit_volume_m3')
+ACTOR_REWARD_DEFINITION = 'half_local_service_reward_plus_half_global_generation_v5'
+SYSTEM_REWARD_DEFINITION = 'half_sum_local_service_rewards_plus_half_global_generation_v5'
+SHORTFALL_UNITS = dict(ecological_flow='m3/s', guaranteed_output='MW', navigation_flow='m3/s')
+INTEGRAL_FIELDS = dict(ecological_flow='deficit_volume_m3', guaranteed_output='deficit_energy_mwh', navigation_flow='deficit_volume_m3')
 REWARD_AGGREGATION = 'sum(gamma**t * daily_reward), t=0 at episode start'
 
 
-def ecological_flow_shortfall(threshold, release):
-    """Return flow deficits after filtering the reward's numerical roundoff."""
-    raw = np.maximum(threshold-release, 0.)
+def service_shortfall(threshold, actual):
+    """Return a deficit in the same units as the threshold and actual value."""
+    raw = np.maximum(threshold-actual, 0.)
     return np.where(raw > 1e-10*np.maximum(threshold, 1.), raw, 0.)
 
 
-def reward_metadata(data):
+def ecological_flow_shortfall(threshold, release):
+    return service_shortfall(threshold, release)
+
+
+def service_requirement_metadata(data):
     requirements = getattr(data, 'service_requirements', None)
+    if requirements is not None:
+        return requirements.metadata()
+    return dict(reservoir_ids=list(IDS), guaranteed_output_file=GUARANTEED_OUTPUT_FILE,
+                guaranteed_output_mw=data.guaranteed_output_mw.tolist(),
+                navigation_flow_file=NAVIGATION_FLOW_FILE, navigation_flow_m3s=data.navigation_flow_m3s.tolist(),
+                time_basis="constant_daily_requirement")
+
+
+def reward_metadata(data):
     return dict(reward_definition=REWARD_DEFINITION,
                 actor_reward_definition=ACTOR_REWARD_DEFINITION,
                 system_reward_definition=SYSTEM_REWARD_DEFINITION,
                 local_global_alpha=LOCAL_GLOBAL_ALPHA,
-                service_requirements=None if requirements is None else requirements.metadata())
+                service_requirements=service_requirement_metadata(data))
 
 
 def validate_discount_factor(value):
@@ -75,7 +88,7 @@ class OperationReward:
     reservoir's requirement; means use the fixed active set, never just the
     violating reservoirs. Those means belong only to the legacy team metric;
     local learning penalties use each reservoir's own relative deficits.
-    Ecological outlet flow is the sole soft constraint. Seasonality does not
+    Ecological flow, navigation flow and guaranteed power are soft requirements. Seasonality does not
     gate its penalty, and it never imposes a hard release floor.
     """
 
@@ -94,27 +107,28 @@ class OperationReward:
         self.dt = float(timestep_seconds)
         if not np.isfinite(self.dt) or self.dt <= 0.:
             raise ValueError('Service shortfall accounting requires a positive time step')
-        if self.requirements is not None:
-            self.thresholds = dict(ecological_flow=np.array(self.requirements.ecological_flow_m3s))
-            if any(v.shape != (len(IDS),) or not np.isfinite(v).all() or (v < 0.).any()
-                   for v in self.thresholds.values()):
-                raise ValueError('Service requirements must be finite nonnegative five-vectors')
+        self.thresholds = dict(
+            ecological_flow=(self.requirements.ecological_flow_m3s if self.requirements is not None else np.zeros(len(IDS))),
+            guaranteed_output=data.guaranteed_output_mw,
+            navigation_flow=data.navigation_flow_m3s)
+        if any(v.shape != (len(IDS),) or not np.isfinite(v).all() or (v < 0.).any()
+               for v in self.thresholds.values()):
+            raise ValueError('Service requirements must be finite nonnegative five-vectors')
 
     def apply(self, transition):
-        if self.requirements is None:
-            self._apply_local_global(transition, {k: np.zeros(len(IDS)) for k in PENALTY_TERMS})
-            return
-        actual = dict(ecological_flow=np.asarray(transition['release']))
+        release = np.asarray(transition['release'])
+        actual = dict(ecological_flow=release, navigation_flow=release, guaranteed_output=np.asarray(transition['power']))
         if any(v.shape != (len(IDS),) or not np.isfinite(v).all() or (v < 0.).any()
                for v in actual.values()):
-            raise ValueError('Ecological reward requires actual finite nonnegative release')
+            raise ValueError('Service rewards require finite nonnegative release and power')
         active = {k: threshold > 0. for k, threshold in self.thresholds.items()}
-        excess, normalized, by_reservoir = {}, {}, {}
+        excess, normalized, local_costs, by_reservoir = {}, {}, {}, {}
         for k, threshold in self.thresholds.items():
-            excess[k] = ecological_flow_shortfall(threshold, actual[k])
+            excess[k] = service_shortfall(threshold, actual[k])
             normalized[k] = np.divide(excess[k], threshold, out=np.zeros(len(IDS)), where=active[k])
             weight = self.settings[k+'_weight'] if self.settings['enabled'] else 0.
-            by_reservoir[k] = weight*normalized[k]/max(int(active[k].sum()), 1)
+            local_costs[k] = weight*normalized[k]
+            by_reservoir[k] = local_costs[k]/max(int(active[k].sum()), 1)
         costs = {k: float(v.sum()) for k, v in by_reservoir.items()}
         penalty = float(sum(costs.values()))
         generation_reward = transition.get('generation_reward', transition['reward'])
@@ -124,18 +138,16 @@ class OperationReward:
         transition.update(generation_reward=generation_reward, reward=reward, reward_penalty=penalty,
             reward_penalty_components=costs, service_shortfalls=excess,
             normalized_service_shortfalls=normalized, service_active_masks=active,
-            service_shortfall_integrals=dict(ecological_flow=excess['ecological_flow']*self.dt),
+            service_shortfall_integrals=dict(ecological_flow=excess['ecological_flow']*self.dt,
+                navigation_flow=excess['navigation_flow']*self.dt,
+                guaranteed_output=excess['guaranteed_output']*(self.dt/3600.)),
             reward_penalty_by_reservoir=sum(by_reservoir.values()))
-        local_costs = {
-            k: (self.settings[k+'_weight'] if self.settings['enabled'] else 0.)*normalized[k]
-            for k in PENALTY_TERMS}
         self._apply_local_global(transition, local_costs)
 
     def _apply_local_global(self, transition, local_costs):
         """Mix local generation/ecology reward with global generation.
 
-        The existing settings and effective service thresholds are reused. No
-        navigation or action-correction penalty is introduced. Global generation
+        The settings and effective service thresholds are reused. Global generation
         is normalized by total installed power; the original team reward stays
         in transition['reward'] for historical evaluation and diagnostics.
         """
@@ -261,6 +273,7 @@ class EpisodeRewardMetrics:
                 mean_relative_shortfall=float(self.relative_sum[term].sum())/eligible if eligible else None,
                 max_relative_shortfall=float(self.relative_max[term].max()),
                 by_reservoir_days=days.tolist(), by_reservoir_active_days=active.tolist(),
+                by_reservoir_violation_rate=[float(c/n) if n else None for c,n in zip(days,active)],
                 by_reservoir_compliance_rate=[1.-int(d)/int(a) if a else None for d,a in zip(days,active)],
                 by_reservoir_max_shortfall=self.violation_max[term].tolist(),
                 **{integral:float(self.integrals[term].sum()),

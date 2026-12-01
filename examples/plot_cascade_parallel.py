@@ -10,10 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-try:
-    from examples.train_cascade_parallel import verify_artifact_manifest
-except ImportError:  # A minimal NumPy/Matplotlib interpreter can still replot evidence.
-    verify_artifact_manifest = None
+from harl.common.artifact_manifest import verify_artifact_manifest
 
 
 VIOLATION_TERMS = ('ecological_flow',)
@@ -188,7 +185,9 @@ def validate_violation_metrics(row):
     Weighted shortfall penalties measure severity, so they cannot reconstruct
     the number of reservoir-days on which a requirement was violated.
     """
-    fields = tuple(term+'_'+suffix for term in VIOLATION_TERMS for suffix in VIOLATION_SUFFIXES)
+    terms = VIOLATION_TERMS + tuple(term for term in ('guaranteed_output', 'navigation_flow')
+                                   if term+'_violation_rate' in row)
+    fields = tuple(term+'_'+suffix for term in terms for suffix in VIOLATION_SUFFIXES)
     scopes = [row]+row['windows']
     if not any(field in scope for scope in scopes for field in fields):
         return False
@@ -197,7 +196,7 @@ def validate_violation_metrics(row):
     if row.get('violation_rate_units', 'fraction') != 'fraction':
         raise ValueError('Stored periodic violation rates must be fractions, not percentages')
     for scope in scopes:
-        for term in VIOLATION_TERMS:
+        for term in terms:
             rate, count, active = [scope[term+'_'+suffix] for suffix in VIOLATION_SUFFIXES]
             if scope['status'] == 'failed':
                 if any(value is not None for value in (rate, count, active)):
@@ -220,7 +219,7 @@ def validate_violation_metrics(row):
                 if summary['reservoir_day_count'] != count or summary['active_reservoir_days'] != active:
                     raise ValueError('Violation counts disagree with the service shortfall summary')
     if row['status'] == 'ok':
-        for term in VIOLATION_TERMS:
+        for term in terms:
             for suffix in ('violation_count', 'active_reservoir_days'):
                 field = term+'_'+suffix
                 if row[field] != sum(window[field] for window in row['windows']):
@@ -353,7 +352,10 @@ def load_episode_log(path, *, derived_trajectory=False):
                     held_out = set(configuration['evaluation_source_years'])
                     for window in row['windows']:
                         years = set(window['source_years'])
-                        if years & held_out or (training_years is not None and not years <= set(training_years)):
+                        if window.get('label') == 'held_out':
+                            if window['source_years'] != configuration['evaluation_source_years']:
+                                raise ValueError('Periodic held-out window differs from configured evaluation years')
+                        elif years & held_out or (training_years is not None and not years <= set(training_years)):
                             raise ValueError('Periodic evaluation windows must use training years only')
                     if 'gamma' in row and float(row['gamma']) != configuration['gamma']:
                         raise ValueError('Evaluator gamma differs from the run configuration')
@@ -408,7 +410,7 @@ def load_episode_log(path, *, derived_trajectory=False):
             manifest_candidates.append(Path(recorded_manifest))
     manifest_path = next((candidate for candidate in manifest_candidates
                           if candidate.is_file()), None)
-    if verify_artifact_manifest is not None and manifest_path is not None:
+    if manifest_path is not None:
         replotted_trajectory = None
         if isinstance(trajectory_png, str) and Path(trajectory_png).suffix.lower() == '.png':
             # The trajectory PNG is a replaceable rendering. The source log and

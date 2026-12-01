@@ -49,3 +49,28 @@ def system_advantages(raw, mode, buffers):
         active = np.logical_or.reduce([b.active_masks[:-1] > 0 for b in buffers])
         return active_row_advantages(raw, active)
     return raw
+
+
+def learning_objective(settings):
+    mode = settings.get('critic_mode', 'global')
+    if mode not in ('global', 'per_reservoir'):
+        raise ValueError('critic_mode must be global or per_reservoir')
+    if mode == 'global':
+        return dict(advantage_source='common_system', critic_reward_layout='system_reward',
+                    reward_formula='0.5 * sum(local rewards) + 0.5 * global generation reward',
+                    actor_value_channels=[0]*5, normalization=SYSTEM_NORMALIZATION_LABELS[advantage_mode(settings)])
+    return dict(advantage_source='individual_mixed', critic_reward_layout='mixed_by_reservoir',
+                reward_formula='0.5 * own local reward + 0.5 * global generation reward',
+                actor_value_channels=list(range(5)), normalization=NORMALIZATION_LABELS[advantage_mode(settings)])
+
+
+def rollout_advantages(raw, mode, buffers):
+    """Normalize each critic channel before pooling reservoir decisions for PPO."""
+    if raw.shape[-1] == 1:
+        return system_advantages(raw, mode, buffers)
+    if raw.ndim != 3 or raw.shape[-1] != len(buffers):
+        raise ValueError('Expected one reward channel per reservoir')
+    if mode == 'active_rows':
+        return np.concatenate([active_row_advantages(raw[..., i:i+1], buffer.active_masks[:-1])
+                               for i, buffer in enumerate(buffers)], axis=-1)
+    return all_row_advantages(raw) if mode == 'all_rows' else raw

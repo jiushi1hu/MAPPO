@@ -26,6 +26,7 @@ VOLUME_CRITIC_STATE_LAYOUT = 'system_storage_inflow_release_limits_forecasts_tar
 TARGET_CRITIC_STATE_LAYOUT = 'system_storage_inflow_release_limits_next7d_forecasts_terminal_targets_v1'
 CASCADE_OBSERVATION_LAYOUTS = {
     'cascade_local_upstream_downstream_system_v7': ('concatenated_five_actor_observations_v1', 22, 110),
+    'cascade_local_upstream_downstream_system_v9': ('concatenated_five_actor_observations_v3', 22, 110),
     'cascade_local_upstream_downstream_system_v8': ('concatenated_five_actor_observations_v2', 21, 105),
 }
 FORECAST_INPUT = 'five_reservoir_next7d_mean_inflow_forecast_1965_2024.csv'
@@ -106,8 +107,10 @@ def _context(payload):
         raise ValueError('Comparison physical_config must be a nonempty mapping')
     expected_signature = legacy.window_signature(settings['periodic_windows'])
     for window in settings['periodic_windows']:
-        if not set(window['source_years']) <= set(settings['training_years']):
-            raise ValueError('Periodic comparison windows must contain training source years only')
+        #if not set(window['source_years']) <= set(settings['training_years']):
+          #  raise ValueError('Periodic comparison windows must contain training source years only')
+        if window['source_years'] != settings['evaluation_source_years']:
+         raise ValueError('Periodic evaluation must use the ordered held-out years')
     if float(payload['gamma']) != float(gamma):
         raise ValueError('Plot gamma disagrees with comparison_context')
     if payload['episode_horizon_days'] != settings['episode_horizon_days']:
@@ -141,9 +144,10 @@ def _observation_dimensions(run):
         expected_critic, raw_dim, state_size = CASCADE_OBSERVATION_LAYOUTS[actor_layout]
         if not has_forecast:
             raise ValueError('The cascade actor observation layout requires the inflow forecast input hash')
-        if (expected_critic == 'concatenated_five_actor_observations_v2' and
+        if (expected_critic in ('concatenated_five_actor_observations_v2', 'concatenated_five_actor_observations_v3') and
                 run['comparison_context']['shared_settings']['physical_config'].get('critic_remaining_horizon', False)):
-            expected_critic = 'concatenated_five_actor_observations_with_remaining_horizon_v1'
+            expected_critic = ('concatenated_five_actor_observations_with_remaining_horizon_v2' if raw_dim == 22 else
+                              'concatenated_five_actor_observations_with_remaining_horizon_v1')
             state_size += 1
         if critic_layout != expected_critic:
             raise ValueError('The cascade actor observation layout requires the matching critic state layout')
@@ -349,16 +353,29 @@ def _make_ecological_violation_rate(run):
     figure, ax = plt.subplots(figsize=(9, 5), constrained_layout=True)
     grid, mean, sd = rounds[in_grid], mean[in_grid], sd[in_grid]
     if np.isfinite(mean).any():
-        label = 'MAPPO mean' if len(settings['seeds']) > 1 else 'MAPPO'
+        label = 'Ecological flow'
         ax.plot(grid, mean, color=COLOR, lw=2, marker='.', label=label)
         if np.isfinite(sd).any():
             ax.fill_between(grid, mean-sd, mean+sd, color=COLOR, alpha=.18, label='±1 SD')
+    for term, label, color in (('guaranteed_output', 'Guaranteed output', '#b45309'),
+                               ('navigation_flow', 'Navigation flow', '#047857')):
+        service_rates = {}
+        for rows in histories:
+            for row in rows:
+                step = row['evaluation_round']
+                rate = row.get(term+'_violation_rate')
+                if rate is not None and row['status'] == 'ok' and step <= MAX_VIOLATION_EVALUATION_ROUND:
+                    service_rates.setdefault(step, []).append(100.*rate)
+        if service_rates:
+            ax.plot(grid, [np.mean(service_rates[t]) if t in service_rates else np.nan for t in grid],
+                    label=label, color=color)
+    if ax.lines:
         ax.legend()
     else:
         ax.text(.5, .5, 'No recorded evaluator rates', transform=ax.transAxes,
                 ha='center', va='center')
-    ax.set(xlabel='Evaluation round', ylabel='Ecological-flow violation rate (%)',
-           title='Ecological-flow violation rate', xlim=(0, MAX_VIOLATION_EVALUATION_ROUND))
+    ax.set(xlabel='Evaluation round', ylabel='Violation rate (%)',
+           title='Service violation rates', xlim=(0, MAX_VIOLATION_EVALUATION_ROUND))
     ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     ax.grid(alpha=.2)
     return figure

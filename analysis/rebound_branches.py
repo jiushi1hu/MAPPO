@@ -73,7 +73,7 @@ def fork_epochs(runner, folder, output):
     joint, adv = joint_shared_actor_batch(core, batch['actors'], advantages, 5)
     assert core.actor_num_mini_batch == 1 and core.ppo_epoch == 5
     core.actor.load_state_dict(start)
-    obs = joint.obs[:-1].reshape(-1,21)
+    obs = joint.obs[:-1].reshape(-1, joint.obs.shape[-1])
     old = probabilities(core.actor, obs)
     core.ppo_epoch = 1  # Diagnostic driver calls the unchanged single-epoch optimizer five times.
     for arm, rate in [('original', .0003), ('half', .00015), ('quarter', .000075)]:

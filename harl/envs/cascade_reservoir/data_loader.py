@@ -10,6 +10,8 @@ IDS = ("WDD", "BHT", "XLD", "XJB", "THR")
 HEAD_MODELS = ("fixed", "storage_sensitivity")
 HEAD_SENSITIVITY_FILE = "reservoir_head_sensitivity.csv"
 SERVICE_REQUIREMENTS_FILE = "reservoir_service_requirements.csv"
+NAVIGATION_FLOW_FILE = "navigation-flow.csv"
+GUARANTEED_OUTPUT_FILE = "guaranteed-output.csv"
 DAILY_LEVEL_LIMITS_FILE = "five_reservoir_daily_level_bounds_1965_2024.csv"
 FLOW_COLUMNS = ("WDD_external_inflow_m3s",) + tuple(
     name + "_interval_inflow_m3s" for name in IDS[1:]
@@ -83,6 +85,36 @@ def read_csv(path):
     return rows
 
 
+def load_guaranteed_output(path):
+    return _load_thresholds(path, "reservoir_id", "guaranteed_output_MW")
+
+
+def _load_thresholds(path, id_column, value_column):
+    """Return validated source magnitudes in cascade order, without unit conversion."""
+    records = {}
+    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        headers = reader.fieldnames or []
+        if len(headers) != len(set(headers)) or not {id_column, value_column} <= set(headers):
+            raise ValueError(f"{path}: missing or duplicate columns for {value_column}")
+        for row in reader:
+            name = (row[id_column] or "").strip()
+            if name not in IDS or name in records:
+                raise ValueError("Unknown or duplicate threshold reservoir: " + name)
+            try:
+                value = float(row[value_column])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Invalid service threshold for " + name) from exc
+            if not np.isfinite(value) or value < 0:
+                raise ValueError("Service threshold must be finite and nonnegative for " + name)
+            records[name] = value
+    if set(records) != set(IDS):
+        raise ValueError("Service input requires exactly one threshold per reservoir")
+    values = np.array([records[name] for name in IDS], dtype=np.float64)
+    values.setflags(write=False)
+    return values
+
+
 def load_inflow_forecast(path, dates):
     """Read the supplied forecast issued for each action date, in IDS order.
 
@@ -138,7 +170,7 @@ class CascadeData:
         if tuple(config["reservoir_ids"]) != IDS:
             raise ValueError("Reservoir order must be WDD/BHT/XLD/XJB/THR")
         rels = ["daily_incremental_inflows_1965_2024.csv", "initial_storage_1965_2024.csv",
-                "reservoir_stage_storage.csv", "reservoir_parameters.csv"]
+                "reservoir_stage_storage.csv", "reservoir_parameters.csv", GUARANTEED_OUTPUT_FILE, NAVIGATION_FLOW_FILE]
         self.hashes = {r: hashlib.sha256((self.root / r).read_bytes()).hexdigest() for r in rels}
         flows = read_csv(self.root / rels[0])
         self.dates = tuple(datetime.strptime(r["date"].strip(), "%Y-%m-%d").date() for r in flows)
@@ -213,6 +245,12 @@ class CascadeData:
         for year, storage in self.initial_storage_by_year.items():
             if not np.isfinite(storage).all() or ((storage < self.vmin) | (storage > self.vmax)).any():
                 raise ValueError("Initial storage outside operating bounds in year " + str(year))
+        self.navigation_flow_m3s = _load_thresholds(self.root / NAVIGATION_FLOW_FILE, "reservoir_idx", "navigation_flow_m3s")
+        if (self.navigation_flow_m3s > self.release_cap).any():
+            raise ValueError("Navigation threshold exceeds total release capacity")
+        self.guaranteed_output_mw = load_guaranteed_output(self.root / GUARANTEED_OUTPUT_FILE)
+        if (self.guaranteed_output_mw > self.power_cap).any():
+            raise ValueError("Guaranteed output exceeds installed capacity")
         self.head_sensitivity = None
         if self.head_model == "storage_sensitivity":
             self._load_head_sensitivity(config)
@@ -372,6 +410,8 @@ class ServiceRequirementsData:
             values.setflags(write=False)
             setattr(self, 'base_' + field, base)
             setattr(self, field, values)
+        self.navigation_flow_m3s = data.navigation_flow_m3s
+        self.guaranteed_output_mw = data.guaranteed_output_mw
         self.paper_reservoir_ids = tuple(records[name]["paper_reservoir_id"] for name in IDS)
         self.sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -379,6 +419,9 @@ class ServiceRequirementsData:
         """Return JSON-compatible values and the input hash without exposing arrays."""
         return dict(file=SERVICE_REQUIREMENTS_FILE, sha256=self.sha256,
                     reservoir_ids=list(IDS), paper_reservoir_ids=list(self.paper_reservoir_ids),
+                    navigation_flow_file=NAVIGATION_FLOW_FILE, navigation_flow_m3s=self.navigation_flow_m3s.tolist(),
+                    guaranteed_output_file=GUARANTEED_OUTPUT_FILE,
+                    guaranteed_output_mw=self.guaranteed_output_mw.tolist(),
                     ecological_flow_m3s=self.ecological_flow_m3s.tolist(),
                     base_ecological_flow_m3s=self.base_ecological_flow_m3s.tolist(),
                     threshold_scales=dict(self.threshold_scales),

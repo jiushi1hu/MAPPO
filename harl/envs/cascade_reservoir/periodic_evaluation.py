@@ -7,23 +7,23 @@ import numpy as np
 import torch
 
 from harl.envs.cascade_reservoir.data_loader import IDS
-from harl.envs.cascade_reservoir.episodes import positive_integer, training_windows
+#from harl.envs.cascade_reservoir.episodes import positive_integer, training_windows
+from harl.envs.cascade_reservoir.episodes import (EpisodeData, positive_integer)
 from harl.envs.cascade_reservoir.evaluation import (
     STANDARDIZED_EVALUATION_FIELDS, evaluate_policy, episode_constraint_status)
 from harl.envs.cascade_reservoir.storage_accounting import storage_change_summary
 from harl.envs.cascade_reservoir.reservoir_physics import InfeasibleCascade
-from harl.envs.cascade_reservoir.reward import REWARD_AGGREGATION, validate_discount_factor
+from harl.envs.cascade_reservoir.reward import PENALTY_TERMS, REWARD_AGGREGATION, validate_discount_factor
 
 
 PERIODIC_EVALUATION_DAYS = 1825
 _EVALUATION_METRICS = (
     'evaluator_return', 'system_evaluator_return', 'global_evaluator_return',
     'mixed_evaluator_returns', 'local_evaluator_returns', 'generation_MWh',
-    'generation_TWh', 'ecological_flow_penalty', 'final_storage_m3',
+    'generation_TWh', 'ecological_flow_penalty', 'guaranteed_output_penalty', 'navigation_flow_penalty', 'navigation_flow_deficit_m3', 'final_storage_m3',
     'initial_storage_m3', 'total_storage_depletion_m3',
 ) + STANDARDIZED_EVALUATION_FIELDS
-_VIOLATION_TERMS = ('ecological_flow',)
-_VIOLATION_METRICS = tuple(term+suffix for term in _VIOLATION_TERMS
+_VIOLATION_METRICS = tuple(term+suffix for term in PENALTY_TERMS
     for suffix in ('_violation_rate', '_violation_count', '_active_reservoir_days'))
 
 
@@ -35,7 +35,7 @@ def _violation_metrics(shortfalls):
     a term with no eligible reservoir-days has an undefined (null) rate.
     """
     result = {}
-    for term in _VIOLATION_TERMS:
+    for term in PENALTY_TERMS:
         summary = shortfalls[term]
         count, eligible = summary['reservoir_day_count'], summary['active_reservoir_days']
         if any(isinstance(value, (bool, np.bool_)) or
@@ -48,45 +48,95 @@ def _violation_metrics(shortfalls):
     return result
 
 
+#def _window_descriptor(data, start_year, years, episode_days, label):
+  #  start, _ = data.indices(start_year, start_year)
+ #   stop = start+episode_days
+ #   external = np.asarray(data.external[start:stop], dtype=np.float64)
+  #  initial = data.initial_storage(start_year)
+  #  return dict(window_id=label+'_'+str(start_year), label=label,
+ #       window_start_year=int(start_year), source_years=[int(year) for year in years],
+  #      episode_horizon_days=episode_days, start_date=data.dates[start].isoformat(),
+  #      end_date=data.dates[stop-1].isoformat(), initial_storage_m3=initial.tolist(),
+  #      initial_level_m=data.levels(initial).tolist(),
+   #     mean_total_external_inflow_m3s=float(external.sum(axis=1).mean()),
+  #      external_inflow_sha256=hashlib.sha256(external.tobytes()).hexdigest())
 def _window_descriptor(data, start_year, years, episode_days, label):
-    start, _ = data.indices(start_year, start_year)
-    stop = start+episode_days
-    external = np.asarray(data.external[start:stop], dtype=np.float64)
+    view = EpisodeData(data, years, episode_days)
+    external = np.asarray(view.external, dtype=np.float64)
     initial = data.initial_storage(start_year)
-    return dict(window_id=label+'_'+str(start_year), label=label,
-        window_start_year=int(start_year), source_years=[int(year) for year in years],
-        episode_horizon_days=episode_days, start_date=data.dates[start].isoformat(),
-        end_date=data.dates[stop-1].isoformat(), initial_storage_m3=initial.tolist(),
+
+    return dict(
+        window_id=label+'_'+str(start_year),
+        label=label,
+        window_start_year=int(start_year),
+        source_years=[int(year) for year in years],
+        episode_horizon_days=episode_days,
+        start_date=view.dates[0].isoformat(),
+        end_date=view.dates[-1].isoformat(),
+        initial_storage_m3=initial.tolist(),
         initial_level_m=data.levels(initial).tolist(),
-        mean_total_external_inflow_m3s=float(external.sum(axis=1).mean()),
-        external_inflow_sha256=hashlib.sha256(external.tobytes()).hexdigest())
+        mean_total_external_inflow_m3s=float(
+            external.sum(axis=1).mean()
+        ),
+        external_inflow_sha256=hashlib.sha256(
+            external.tobytes()
+        ).hexdigest()
+    )
 
-
+#def select_periodic_window(data, episode_days=PERIODIC_EVALUATION_DAYS):
+  #  """Select the median-inflow training sequence once for all seeds and rounds."""
+   # days = positive_integer(episode_days, 'periodic_evaluation_days')
+    #candidates = training_windows(data, days)
+    #ranked = []
+    #for year, years in candidates.items():
+    #    start, _ = data.indices(year, year)
+    #    mean = float(data.external[start:start+days].sum(axis=1).mean())
+    #    ranked.append((mean, int(year), years))
+    #ranked.sort(key=lambda item: (item[0], item[1]))
+    #_, year, years = ranked[len(ranked)//2]
+    #return _window_descriptor(data, year, years, days, 'median')
 def select_periodic_window(data, episode_days=PERIODIC_EVALUATION_DAYS):
-    """Select the median-inflow training sequence once for all seeds and rounds."""
+    """Use the five held-out typical years for all seeds and rounds."""
     days = positive_integer(episode_days, 'periodic_evaluation_days')
-    candidates = training_windows(data, days)
-    ranked = []
-    for year, years in candidates.items():
-        start, _ = data.indices(year, year)
-        mean = float(data.external[start:start+days].sum(axis=1).mean())
-        ranked.append((mean, int(year), years))
-    ranked.sort(key=lambda item: (item[0], item[1]))
-    _, year, years = ranked[len(ranked)//2]
-    return _window_descriptor(data, year, years, days, 'median')
+    years = list(data.evaluation_years)
+    return _window_descriptor(data, years[0], years, days, 'held_out')
 
-
+#def _validate_window(data, window):
+  #  if not isinstance(window, dict):
+  #      raise ValueError('Periodic evaluation requires one fixed window descriptor')
+   # days = positive_integer(window['episode_horizon_days'], 'periodic_evaluation_days')
+  #  start = positive_integer(window['window_start_year'], 'window_start_year')
+  #  years = training_windows(data, days).get(start)
+  #  if years is None or years != window['source_years'] or set(years) & set(data.evaluation_years):
+  #      raise ValueError('Periodic evaluation requires one complete consecutive training-only sequence')
+  #  if _window_descriptor(data, start, years, days, window['label']) != window:
+  #      raise ValueError('Periodic evaluation dates, inflows or initial conditions changed')
 def _validate_window(data, window):
     if not isinstance(window, dict):
-        raise ValueError('Periodic evaluation requires one fixed window descriptor')
-    days = positive_integer(window['episode_horizon_days'], 'periodic_evaluation_days')
-    start = positive_integer(window['window_start_year'], 'window_start_year')
-    years = training_windows(data, days).get(start)
-    if years is None or years != window['source_years'] or set(years) & set(data.evaluation_years):
-        raise ValueError('Periodic evaluation requires one complete consecutive training-only sequence')
-    if _window_descriptor(data, start, years, days, window['label']) != window:
-        raise ValueError('Periodic evaluation dates, inflows or initial conditions changed')
+        raise ValueError(
+            'Periodic evaluation requires one fixed window descriptor'
+        )
 
+    days = positive_integer(
+        window['episode_horizon_days'],
+        'periodic_evaluation_days'
+    )
+
+    years = list(data.evaluation_years)
+
+    if window['source_years'] != years:
+        raise ValueError(
+            'Periodic evaluation must use the ordered held-out years'
+        )
+
+    expected = _window_descriptor(
+        data, years[0], years, days, 'held_out'
+    )
+
+    if expected != window:
+        raise ValueError(
+            'Periodic evaluation dates, inflows or initial conditions changed'
+        )
 
 @contextmanager
 def _preserve_training_state(actors):
@@ -150,6 +200,9 @@ def evaluate_periodic_policy(actors, data, physical_config, *, seed, evaluation_
             mixed_evaluator_returns=measured['episode_mixed_rewards'],
             local_evaluator_returns=measured['episode_local_rewards'],
             generation_MWh=measured['energy_MWh'], generation_TWh=measured['energy_TWh'],
+            navigation_flow_penalty=measured['episode_penalty_navigation_flow'],
+            navigation_flow_deficit_m3=measured['service_shortfalls']['navigation_flow']['deficit_volume_m3'],
+            guaranteed_output_penalty=measured['episode_penalty_guaranteed_output'],
             ecological_flow_penalty=measured['episode_penalty_ecological_flow'],
             final_storage_m3=measured['final_storage_m3'],
             total_storage_depletion_m3=measured['total_storage_depletion_m3'],
