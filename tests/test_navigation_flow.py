@@ -39,7 +39,8 @@ class NavigationFlowTest(unittest.TestCase):
         reference = transition(0.)
         self.assertEqual(day['reward_penalty_components'],
                          dict(navigation_flow=.5, ecological_flow=0., guaranteed_output=0.))
-        np.testing.assert_allclose(reference['mixed_rewards']-day['mixed_rewards'], [0, 0, 0, .5, 0])
+        np.testing.assert_allclose(reference['mixed_rewards']-day['mixed_rewards'], [.5]*5)
+        np.testing.assert_array_equal(reference['local_rewards'], day['local_rewards'])
         self.assertAlmostEqual(reference['system_reward']-day['system_reward'], .5)
         metrics = EpisodeRewardMetrics(.5)
         for row in (day, reference):
@@ -56,3 +57,28 @@ class NavigationFlowTest(unittest.TestCase):
         inactive = EpisodeRewardMetrics(1.)
         inactive.update(transition(2.))
         self.assertIsNone(inactive.shortfall_summary()['navigation_flow']['reservoir_day_rate'])
+
+    def test_unit_weight_learning_rewards_and_discounted_statistics(self):
+        data = SimpleNamespace(power_cap=np.array([10., 20., 30., 40., 50.]),
+            guaranteed_output_mw=np.array([10., 0., 0., 0., 0.]),
+            service_requirements=SimpleNamespace(ecological_flow_m3s=np.array([0., 4., 0., 0., 0.])),
+            navigation_flow_m3s=np.array([0., 0., 0., 4., 8.]))
+        row = dict(release=np.array([0., 1., 0., 2., 2.]), power=np.array([5., 20., 0., 20., 0.]),
+                   reward=45./150.)
+        OperationReward(data, reward_settings({'reward_penalties': {'enabled': True}})).apply(row)
+        local = np.array([0., .25, 0., .5, 0.])
+        global_reward = 45./150. - (.5 + .75)
+        np.testing.assert_allclose(row['local_rewards'], local)
+        self.assertAlmostEqual(row['global_reward'], global_reward)
+        np.testing.assert_allclose(row['mixed_rewards'], .5 * (local + global_reward))
+        self.assertAlmostEqual(row['system_reward'], .5 * (local.sum() + global_reward))
+        metrics = EpisodeRewardMetrics(.5)
+        metrics.update(row)
+        metrics.update(row)
+        stats = metrics.summary(detailed=True)
+        np.testing.assert_allclose(stats['episode_mixed_rewards'], 1.5 * row['mixed_rewards'])
+        self.assertAlmostEqual(stats['episode_global_generation_reward'], 1.5 * 45./150.)
+        self.assertAlmostEqual(stats['episode_global_navigation_penalty'], 1.5 * 1.25)
+        np.testing.assert_allclose(stats['episode_global_navigation_penalties_by_reservoir'],
+                                   [0., 0., 0., .75, 1.125])
+        self.assertEqual(set(stats['episode_local_penalty_components']), {'ecological_flow', 'guaranteed_output'})

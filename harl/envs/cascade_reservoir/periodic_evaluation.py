@@ -8,7 +8,8 @@ import torch
 
 from harl.envs.cascade_reservoir.data_loader import IDS
 #from harl.envs.cascade_reservoir.episodes import positive_integer, training_windows
-from harl.envs.cascade_reservoir.episodes import (EpisodeData, positive_integer)
+#from harl.envs.cascade_reservoir.episodes import (EpisodeData, positive_integer)
+from harl.envs.cascade_reservoir.episodes import (EpisodeData, positive_integer, training_windows)
 from harl.envs.cascade_reservoir.evaluation import (
     STANDARDIZED_EVALUATION_FIELDS, evaluate_policy, episode_constraint_status)
 from harl.envs.cascade_reservoir.storage_accounting import storage_change_summary
@@ -18,7 +19,8 @@ from harl.envs.cascade_reservoir.reward import PENALTY_TERMS, REWARD_AGGREGATION
 
 PERIODIC_EVALUATION_DAYS = 1825
 _EVALUATION_METRICS = (
-    'evaluator_return', 'system_evaluator_return', 'global_evaluator_return',
+    'evaluator_return', 'system_evaluator_return', 'global_evaluator_return','undiscounted_system_evaluator_return',
+    'global_generation_reward', 'global_navigation_penalty',
     'mixed_evaluator_returns', 'local_evaluator_returns', 'generation_MWh',
     'generation_TWh', 'ecological_flow_penalty', 'guaranteed_output_penalty', 'navigation_flow_penalty', 'navigation_flow_deficit_m3', 'final_storage_m3',
     'initial_storage_m3', 'total_storage_depletion_m3',
@@ -95,12 +97,31 @@ def _window_descriptor(data, start_year, years, episode_days, label):
     #ranked.sort(key=lambda item: (item[0], item[1]))
     #_, year, years = ranked[len(ranked)//2]
     #return _window_descriptor(data, year, years, days, 'median')
-def select_periodic_window(data, episode_days=PERIODIC_EVALUATION_DAYS):
-    """Use the five held-out typical years for all seeds and rounds."""
-    days = positive_integer(episode_days, 'periodic_evaluation_days')
-    years = list(data.evaluation_years)
-    return _window_descriptor(data, years[0], years, days, 'held_out')
+#def select_periodic_window(data, episode_days=PERIODIC_EVALUATION_DAYS):
+ #   """Use the five held-out typical years for all seeds and rounds."""
+  #  days = positive_integer(episode_days, 'periodic_evaluation_days')
+  #  years = list(data.evaluation_years)
+   # return _window_descriptor(data, years[0], years, days, 'held_out')
+def select_periodic_window(
+    data,
+    episode_days=PERIODIC_EVALUATION_DAYS
+):
+    """Use a fixed independent validation sequence."""
 
+    days = positive_integer(
+        episode_days,
+        'periodic_evaluation_days'
+    )
+
+    years = list(data.validation_years)
+
+    return _window_descriptor(
+        data,
+        years[0],
+        years,
+        days,
+        'validation'
+    )
 #def _validate_window(data, window):
   #  if not isinstance(window, dict):
   #      raise ValueError('Periodic evaluation requires one fixed window descriptor')
@@ -111,10 +132,37 @@ def select_periodic_window(data, episode_days=PERIODIC_EVALUATION_DAYS):
   #      raise ValueError('Periodic evaluation requires one complete consecutive training-only sequence')
   #  if _window_descriptor(data, start, years, days, window['label']) != window:
   #      raise ValueError('Periodic evaluation dates, inflows or initial conditions changed')
+#def _validate_window(data, window):
+ #   if not isinstance(window, dict):
+  #      raise ValueError(
+  #          'Periodic evaluation requires one fixed window descriptor'
+  #      )
+#
+  #  days = positive_integer(
+  #      window['episode_horizon_days'],
+  #      'periodic_evaluation_days'
+   # )
+#
+   # years = list(data.evaluation_years)
+#
+  #  if window['source_years'] != years:
+ #       raise ValueError(
+   #         'Periodic evaluation must use the ordered held-out years'
+  #      )
+#
+ #   expected = _window_descriptor(
+  #      data, years[0], years, days, 'held_out'
+  #  )
+#
+ #   if expected != window:
+ #       raise ValueError(
+  #          'Periodic evaluation dates, inflows or initial conditions changed'
+ #       )
 def _validate_window(data, window):
+
     if not isinstance(window, dict):
         raise ValueError(
-            'Periodic evaluation requires one fixed window descriptor'
+            'Periodic evaluation requires one fixed validation window'
         )
 
     days = positive_integer(
@@ -122,20 +170,34 @@ def _validate_window(data, window):
         'periodic_evaluation_days'
     )
 
-    years = list(data.evaluation_years)
+    years = list(data.validation_years)
 
     if window['source_years'] != years:
         raise ValueError(
-            'Periodic evaluation must use the ordered held-out years'
+            'Periodic evaluation must use the ordered validation years'
+        )
+
+    if set(years) & set(data.training_years):
+        raise ValueError(
+            'Validation years overlap training years'
+        )
+
+    if set(years) & set(data.evaluation_years):
+        raise ValueError(
+            'Validation years overlap test years'
         )
 
     expected = _window_descriptor(
-        data, years[0], years, days, 'held_out'
+        data,
+        years[0],
+        years,
+        days,
+        'validation'
     )
 
     if expected != window:
         raise ValueError(
-            'Periodic evaluation dates, inflows or initial conditions changed'
+            'Validation dates, inflows or initial conditions changed'
         )
 
 @contextmanager
@@ -196,7 +258,10 @@ def evaluate_periodic_policy(actors, data, physical_config, *, seed, evaluation_
         result.update({metric: measured[metric] for metric in STANDARDIZED_EVALUATION_FIELDS})
         result.update(evaluator_return=measured['episode_reward'],
             system_evaluator_return=measured['episode_system_reward'],
+            undiscounted_system_evaluator_return=measured['undiscounted_system_reward'],
             global_evaluator_return=measured['episode_global_reward'],
+            global_generation_reward=measured['episode_global_generation_reward'],
+            global_navigation_penalty=measured['episode_global_navigation_penalty'],
             mixed_evaluator_returns=measured['episode_mixed_rewards'],
             local_evaluator_returns=measured['episode_local_rewards'],
             generation_MWh=measured['energy_MWh'], generation_TWh=measured['energy_TWh'],
@@ -216,7 +281,7 @@ def evaluate_periodic_policy(actors, data, physical_config, *, seed, evaluation_
     constraint_status = episode_constraint_status(completed=completed, physical_feasible=completed,
         service_shortfalls=result['service_shortfalls'])
     result.update(constraint_status)
-    record = dict(record_type='periodic_evaluation', phase='training_evaluation',
+    record = dict(record_type='periodic_evaluation', phase='validation_evaluation',
         seed=int(seed), evaluation_round=int(evaluation_round), training_steps=int(training_steps),
         status=result['status'], window_count=1, successful_window_count=int(completed),
         completed_window_count=int(completed), gamma=gamma, deterministic=True,

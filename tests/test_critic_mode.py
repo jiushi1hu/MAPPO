@@ -8,7 +8,8 @@ from harl.common.advantages import learning_objective, rollout_advantages
 
 class CriticModeTest(unittest.TestCase):
     def test_channel_mapping_and_active_normalization(self):
-        self.assertEqual(learning_objective({})['actor_value_channels'], [0]*5)
+        self.assertEqual(learning_objective({})['actor_value_channels'], list(range(5)))
+        self.assertEqual(learning_objective({'critic_mode': 'global'})['actor_value_channels'], [0]*5)
         settings = {'critic_mode': 'per_reservoir'}
         self.assertEqual(learning_objective(settings)['actor_value_channels'], list(range(5)))
         raw = np.arange(15, dtype=np.float32).reshape(3, 1, 5)

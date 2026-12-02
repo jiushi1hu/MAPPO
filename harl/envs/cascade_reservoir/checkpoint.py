@@ -217,11 +217,12 @@ def save_checkpoint(runner, path):
     metadata = _plain(dict(seed=runner.seed, policy_update=runner.update_count, policy_stage='post_update',
         policy_episode=runner.completed_episodes, training_steps=runner.training_steps,
         episode_horizon_days=runner.length, action_bins=runner.action_bins,
-        reservoir_ids=list(IDS), **layout_metadata,
+        reservoir_ids=list(IDS), **layout_metadata, **reward_metadata(runner.data),
         observation=runner.envs[0].observation_metadata(), settings=settings,
         settings_sha256=_digest(settings), data_root=runner.data.root,
         data_hashes=data_hashes, source_hashes=_source_hashes(),
         training_years=list(runner.data.training_years),
+        validation_years=list(runner.data.validation_years),
         evaluation_years=list(runner.data.evaluation_years),
         evaluation_labels=list(runner.data.evaluation_labels),
         model_hashes=dict(actors=[_state_hash(s) for s in actor_states],
@@ -345,6 +346,7 @@ def load_checkpoint(path, data_root=None):
             [data.training_years[0]], 1, metadata['action_bins'])
         if (data.hashes != metadata['data_hashes'] or
                 list(data.training_years) != metadata['training_years'] or
+                list(data.validation_years) != metadata.get('validation_years') or
                 list(data.evaluation_years) != metadata['evaluation_years'] or
                 list(data.evaluation_labels) != metadata['evaluation_labels']):
             raise ValueError('Checkpoint dataset/split provenance mismatch')
@@ -454,6 +456,8 @@ class FrozenCascadePolicy:
         years = [int(y) for y in years]
         if set(years).issubset(self.data.training_years):
             phase = 'training_evaluation'
+        elif set(years).issubset(self.data.validation_years):
+            phase = 'validation'
         elif set(years).issubset(self.data.evaluation_years):
             phase = 'evaluation'
         else:

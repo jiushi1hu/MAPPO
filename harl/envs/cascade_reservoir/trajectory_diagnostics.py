@@ -15,7 +15,7 @@ from harl.common.advantages import advantage_mode, rollout_advantages
 from harl.envs.cascade_reservoir.data_loader import IDS
 from harl.envs.cascade_reservoir.dispatch_kernel import release_from_normalized_action
 from harl.envs.cascade_reservoir.learning_signal import critic_reward_spec
-from harl.envs.cascade_reservoir.reward import PENALTY_TERMS, ecological_flow_shortfall
+from harl.envs.cascade_reservoir.reward import LOCAL_PENALTY_TERMS, ecological_flow_shortfall
 
 
 _PHYSICAL_COLUMNS = {
@@ -31,6 +31,7 @@ _PHYSICAL_COLUMNS = {
     'mass_balance_residual_m3': 'residual', 'normalized_action': 'normalized_actions',
     'local_generation_reward': 'local_generation_rewards',
     'local_reward_penalty': 'local_reward_penalties',
+    'global_navigation_penalty_contribution': 'global_navigation_penalties',
     'local_reward': 'local_rewards', 'mixed_reward': 'mixed_rewards',
 }
 _SERVICE_COLUMNS = {
@@ -52,7 +53,7 @@ TRAJECTORY_DIAGNOSTIC_FIELDS = (
     'source_years', 'episode_step', 'date', 'reservoir_id', 'value_channel',
     'collection_policy_update', 'probability_source', 'action_selection',
     *_PHYSICAL_COLUMNS,
-    'local_ecological_flow_penalty', 'local_guaranteed_output_penalty', 'local_navigation_flow_penalty',
+    'local_ecological_flow_penalty', 'local_guaranteed_output_penalty',
     *_SERVICE_COLUMNS, 'global_reward', 'system_reward', 'legacy_team_reward',
     'legacy_generation_reward', 'sampled_action_index', 'effective_action_index',
     'action_bins', 'forced_action', 'sampled_action_probability',
@@ -180,8 +181,8 @@ class TrajectoryDiagnosticsWriter:
     Effective probabilities on forced rows are left blank, excluding synthetic
     ``exp(0)=1`` buffer placeholders. Actual sampled-command likelihoods and
     policy entropy remain available; their objective weight is zero.
-    Each actor row has uniform temporal weight and the common system-return
-    value and advantage.
+    Each actor row has uniform temporal weight and uses the value and
+    advantage of its configured critic channel.
     """
 
     def __init__(self, path):
@@ -269,7 +270,7 @@ class TrajectoryDiagnosticsWriter:
             for column, (group, term) in _SERVICE_COLUMNS.items():
                 value = transition.get(group, {}).get(term)
                 row[column] = None if value is None else _array(value, (len(IDS),), column).copy()
-            for term in PENALTY_TERMS:
+            for term in LOCAL_PENALTY_TERMS:
                 row['local_'+term+'_penalty'] = _array(
                     transition['local_reward_penalty_components'][term], (len(IDS),), term).copy()
             row.update({key:_number(transition.get(key, transition['reward'])
@@ -379,7 +380,7 @@ class TrajectoryDiagnosticsWriter:
                     row.update({name:float(transition[source][i]) for name,source in _PHYSICAL_COLUMNS.items()})
                     row.update({name:None if transition[name] is None else float(transition[name][i])
                                 for name in _SERVICE_COLUMNS})
-                    for term in PENALTY_TERMS:
+                    for term in LOCAL_PENALTY_TERMS:
                         key = 'local_'+term+'_penalty'
                         row[key] = float(transition[key][i])
                     row.update(global_reward=transition['global_reward'], system_reward=transition['system_reward'],

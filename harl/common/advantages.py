@@ -52,15 +52,15 @@ def system_advantages(raw, mode, buffers):
 
 
 def learning_objective(settings):
-    mode = settings.get('critic_mode', 'global')
+    mode = settings.get('critic_mode', 'per_reservoir')
     if mode not in ('global', 'per_reservoir'):
         raise ValueError('critic_mode must be global or per_reservoir')
     if mode == 'global':
         return dict(advantage_source='common_system', critic_reward_layout='system_reward',
-                    reward_formula='0.5 * sum(local rewards) + 0.5 * global generation reward',
+                    reward_formula='0.5 * sum(local rewards) + 0.5 * global reward',
                     actor_value_channels=[0]*5, normalization=SYSTEM_NORMALIZATION_LABELS[advantage_mode(settings)])
     return dict(advantage_source='individual_mixed', critic_reward_layout='mixed_by_reservoir',
-                reward_formula='0.5 * own local reward + 0.5 * global generation reward',
+                reward_formula='0.5 * own local reward + 0.5 * global reward',
                 actor_value_channels=list(range(5)), normalization=NORMALIZATION_LABELS[advantage_mode(settings)])
 
 

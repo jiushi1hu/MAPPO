@@ -32,7 +32,8 @@ CASCADE_OBSERVATION_LAYOUTS = {
 FORECAST_INPUT = 'five_reservoir_next7d_mean_inflow_forecast_1965_2024.csv'
 SHARED_FIELDS = (
     'episode_horizon_days', 'parallel_environments', 'episodes_per_seed',
-    'gamma', 'action_bins', 'seeds', 'training_years', 'evaluation_source_years',
+    'gamma', 'action_bins', 'seeds', 'training_years',
+    'validation_source_years', 'evaluation_source_years',
     'window_sampling', 'physical_config', 'periodic_windows', 'evaluation_interval',
 )
 
@@ -49,6 +50,7 @@ def context_from_configuration(metadata):
     experiment = config['experiment']
     shared = dict(
         episode_horizon_days=metadata['episode_horizon_days'],
+        validation_source_years=metadata['validation_source_years'],
         parallel_environments=metadata['parallel_environments'],
         episodes_per_seed=metadata['episodes_per_seed'],
         gamma=config['algo']['gamma'], action_bins=config['model']['action_bins'],
@@ -66,6 +68,25 @@ def context_from_configuration(metadata):
         if key in config:
             shared[key] = config[key]
     return dict(shared_settings=shared, data_hashes=metadata["data_hashes"])
+
+
+def _validate_validation_windows(windows, settings):
+    """Require Figure 6 to use the fixed, independent validation sequence."""
+    if not isinstance(windows, list) or len(windows) != 1:
+        raise ValueError('Expected exactly one fixed validation window')
+    window = windows[0]
+    if window.get('label') != 'validation':
+        raise ValueError('Periodic evaluation must use a validation window')
+    if window['source_years'] != settings['validation_source_years']:
+        raise ValueError('Periodic evaluation differs from the ordered validation years')
+    years = set(window['source_years'])
+    if years & set(settings['training_years']):
+        raise ValueError('Periodic evaluation overlaps training years')
+    if years & set(settings['evaluation_source_years']):
+        raise ValueError('Periodic evaluation overlaps final test years')
+    if window['episode_horizon_days'] != settings['episode_horizon_days']:
+        raise ValueError('Validation horizon differs from the configured episode horizon')
+    return legacy.window_signature(windows)
 
 
 def _context(payload):
@@ -93,24 +114,31 @@ def _context(payload):
     gamma = settings['gamma']
     if isinstance(gamma, bool) or not np.isfinite(float(gamma)) or not 0 <= float(gamma) <= 1:
         raise ValueError('Comparison gamma must be finite and in [0, 1]')
-    for key in ('seeds', 'training_years', 'evaluation_source_years'):
+    for key in ('seeds', 'training_years', 'validation_source_years', 'evaluation_source_years'):
         values = settings[key]
         if (not isinstance(values, list) or not values or
                 any(isinstance(v, bool) or not isinstance(v, int) for v in values) or
                 len(set(values)) != len(values)):
             raise ValueError(key+' must contain unique integers')
-    if set(settings['training_years']) & set(settings['evaluation_source_years']):
-        raise ValueError('Training and held-out source years must be disjoint')
+    training = set(settings['training_years'])
+    validation_years = settings['validation_source_years']
+    validation = set(validation_years)
+    test = set(settings['evaluation_source_years'])
+    if (len(training), len(validation), len(test)) != (50, 5, 5):
+        raise ValueError('Expected a 50+5+5 training/validation/test split')
+    if training & validation or training & test or validation & test:
+        raise ValueError('Training, validation and test years must be pairwise disjoint')
+    if training | validation | test != set(range(1965, 2025)):
+        raise ValueError('Dataset split must cover exactly 1965--2024')
+    if validation_years != list(range(validation_years[0], validation_years[0] + 5)):
+        raise ValueError('Validation years must be consecutive and chronological')
     if settings['window_sampling'] not in ('coverage_balanced', 'uniform'):
         raise ValueError('Unknown comparison training-window sampling mode')
     if not isinstance(settings['physical_config'], dict) or not settings['physical_config']:
         raise ValueError('Comparison physical_config must be a nonempty mapping')
-    expected_signature = legacy.window_signature(settings['periodic_windows'])
-    for window in settings['periodic_windows']:
-        #if not set(window['source_years']) <= set(settings['training_years']):
-          #  raise ValueError('Periodic comparison windows must contain training source years only')
-        if window['source_years'] != settings['evaluation_source_years']:
-         raise ValueError('Periodic evaluation must use the ordered held-out years')
+    expected_signature = _validate_validation_windows(
+        settings['periodic_windows'], settings
+    )
     if float(payload['gamma']) != float(gamma):
         raise ValueError('Plot gamma disagrees with comparison_context')
     if payload['episode_horizon_days'] != settings['episode_horizon_days']:
@@ -203,7 +231,11 @@ def _validate_architecture(run):
                 reward_formula='0.5 * sum(local rewards) + 0.5 * global generation reward',
                 actor_value_channels=[0]*5,
                 normalization=SYSTEM_NORMALIZATION_LABELS[advantage_mode(settings['algo'])])
-        if objective != expected_objective:
+        # Earlier runs used a generation-only global term in the same layout.
+        current_objective = dict(expected_objective)
+        current_objective['reward_formula'] = expected_objective['reward_formula'].replace(
+            'global generation reward', 'global reward')
+        if objective not in (expected_objective, current_objective):
             raise ValueError('Learning objective does not match the algorithm reward/value layout')
         if objective.get('critic_reward_layout') == 'mixed_by_reservoir_then_legacy_team':
             critic_dim = 6  # Historical runs used five mixed values plus a legacy head.
@@ -251,6 +283,9 @@ def validate_run(run):
     _, histories, _ = legacy.periodic_histories(run)
     for rows in histories:
         for row in rows:
+            _validate_validation_windows(
+                row['windows'], run['comparison_context']['shared_settings']
+            )
             legacy.validate_periodic_row(row, signature)
             if 'gamma' in row and float(row['gamma']) != float(run['gamma']):
                 raise ValueError('Periodic gamma differs from plot gamma')
@@ -272,7 +307,8 @@ def load_run(path):
     return run
 
 
-FIGURE_CATEGORIES = ('learning', 'ecological_violation_rate', 'trajectories')
+#FIGURE_CATEGORIES = ('learning', 'ecological_violation_rate', 'trajectories')
+FIGURE_CATEGORIES = ('learning','ecological_violation_rate','figure6','trajectories')
 MAX_VIOLATION_EVALUATION_ROUND = 50
 
 
@@ -318,6 +354,12 @@ def _held_out(run):
             if row.get('completed') and row.get('physical_feasible')]
     if not rows:
         raise ValueError('No completed held-out MAPPO evaluation')
+    test_years = run['comparison_context']['shared_settings']['evaluation_source_years']
+    for row in rows:
+        if row.get('source_years') != test_years:
+            raise ValueError('Final test trajectory differs from the ordered held-out test years')
+        if row['episode_horizon_days'] != run['episode_horizon_days']:
+            raise ValueError('Final test horizon differs from the configured episode horizon')
     return sorted(rows, key=lambda row: row['seed'])
 
 
@@ -331,46 +373,40 @@ def _make_ecological_violation_rate(run):
     # Keep missing scheduled rounds as gaps and include recorded off-schedule
     # rounds, such as the final update when it falls between scheduled rounds.
     in_grid = rounds % settings['evaluation_interval'] == 0
-    rates = np.full((len(histories), len(rounds)), np.nan)
+    services = (('ecological_flow', 'Ecological flow', COLOR),
+                ('guaranteed_output', 'Guaranteed output', '#b45309'),
+                ('navigation_flow', 'Navigation flow', '#047857'))
+    rates = {term: np.full((len(histories), len(rounds)), np.nan) for term, _, _ in services}
     for index, rows in enumerate(histories):
         for row in rows:
             step = row['evaluation_round']
             if step > MAX_VIOLATION_EVALUATION_ROUND:
                 break
             in_grid[step] = True
-            rate = row.get('ecological_flow_violation_rate')
-            if row['status'] == 'ok' and rate is not None:
-                rates[index, step] = 100. * float(rate)
-
-    mean = np.full(len(rounds), np.nan)
-    sd = np.full(len(rounds), np.nan)
-    for step in np.flatnonzero(np.isfinite(rates).any(axis=0)):
-        values = rates[np.isfinite(rates[:, step]), step]
-        mean[step] = values.mean()
-        if len(values) > 1:
-            sd[step] = values.std(ddof=1)
+            if row['status'] == 'ok':
+                for term, _, _ in services:
+                    rate = row.get(term+'_violation_rate')
+                    if rate is not None:
+                        rates[term][index, step] = 100. * float(rate)
 
     figure, ax = plt.subplots(figsize=(9, 5), constrained_layout=True)
-    grid, mean, sd = rounds[in_grid], mean[in_grid], sd[in_grid]
-    if np.isfinite(mean).any():
-        label = 'Ecological flow'
-        ax.plot(grid, mean, color=COLOR, lw=2, marker='.', label=label)
+    grid = rounds[in_grid]
+    for term, label, color in services:
+        mean = np.full(len(grid), np.nan)
+        sd = np.full(len(grid), np.nan)
+        for i, step in enumerate(grid):
+            values = rates[term][:, step]
+            values = values[np.isfinite(values)]
+            if values.size:
+                mean[i] = values.mean()
+            if values.size > 1:
+                sd[i] = values.std(ddof=1)
+        if np.isfinite(mean).any():
+            ax.plot(grid, mean, color=color, lw=2, marker='.', label=label)
         if np.isfinite(sd).any():
-            ax.fill_between(grid, mean-sd, mean+sd, color=COLOR, alpha=.18, label='±1 SD')
-    for term, label, color in (('guaranteed_output', 'Guaranteed output', '#b45309'),
-                               ('navigation_flow', 'Navigation flow', '#047857')):
-        service_rates = {}
-        for rows in histories:
-            for row in rows:
-                step = row['evaluation_round']
-                rate = row.get(term+'_violation_rate')
-                if rate is not None and row['status'] == 'ok' and step <= MAX_VIOLATION_EVALUATION_ROUND:
-                    service_rates.setdefault(step, []).append(100.*rate)
-        if service_rates:
-            ax.plot(grid, [np.mean(service_rates[t]) if t in service_rates else np.nan for t in grid],
-                    label=label, color=color)
+            ax.fill_between(grid, mean-sd, mean+sd, color=color, alpha=.18)
     if ax.lines:
-        ax.legend()
+        ax.legend(title='Shading: ±1 SD across seeds')
     else:
         ax.text(.5, .5, 'No recorded evaluator rates', transform=ax.transAxes,
                 ha='center', va='center')
@@ -423,9 +459,144 @@ def _make_trajectories(run, seed):
     return make_operation_figure(series_by_label)
 
 
+def _make_figure6(run):
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import MaxNLocator
+
+    _, histories, grids = legacy.periodic_histories(run)
+
+    settings = run['comparison_context']['shared_settings']
+
+    updates = (
+        settings['episodes_per_seed']
+        // settings['parallel_environments']
+    )
+
+    interval = settings['evaluation_interval']
+
+    grid = np.union1d(
+        np.arange(0, updates + 1, interval),
+        np.concatenate(grids)
+    )
+
+    metrics = [
+        ('undiscounted_system_evaluator_return',
+         'Evaluator return', 'Return', 1.0),
+
+        ('generation_TWh',
+         'Total generation', 'Generation (TWh)', 1.0),
+
+        ('navigation_flow_violation_rate',
+         'Navigation-flow violation rate', 'Violation rate (%)', 100.0),
+
+        ('ecological_flow_violation_rate',
+         'Ecological-flow violation rate', 'Violation rate (%)', 100.0),
+
+        ('guaranteed_output_violation_rate',
+         'Guaranteed-output violation rate', 'Violation rate (%)', 100.0),
+    ]
+
+    figure, axes = plt.subplots(
+        2, 3,
+        figsize=(15, 8),
+        constrained_layout=True
+    )
+
+    axes = axes.ravel()
+
+    for index, (field, title, ylabel, scale) in enumerate(metrics):
+
+        aligned = np.full(
+            (len(histories), len(grid)),
+            np.nan
+        )
+
+        for seed_index, rows in enumerate(histories):
+            for row in rows:
+
+                if row['status'] != 'ok':
+                    continue
+
+                if field not in row:
+                    raise ValueError(
+                        'Missing evaluation metric: ' + field
+                    )
+
+                value = row[field]
+
+                if value is None:
+                    continue
+
+                position = np.searchsorted(
+                    grid, row['evaluation_round']
+                )
+
+                aligned[seed_index, position] = (
+                    float(value) * scale
+                )
+
+        mean = np.full(len(grid), np.nan)
+        sd = np.full(len(grid), np.nan)
+
+        for j in range(len(grid)):
+
+            values = aligned[:, j]
+            values = values[np.isfinite(values)]
+
+            if len(values) > 0:
+                mean[j] = values.mean()
+
+            if len(values) > 1:
+                sd[j] = values.std(ddof=1)
+
+        ax = axes[index]
+
+        ax.plot(
+            grid, mean,
+            color=COLOR,
+            linewidth=2,
+            label='MAPPO mean'
+        )
+
+        ax.fill_between(
+            grid,
+            mean - sd,
+            mean + sd,
+            color=COLOR,
+            alpha=0.18,
+            label='±1 SD'
+        )
+
+        ax.set(
+            xlabel='Evaluation round',
+            ylabel=ylabel,
+            title=title
+        )
+
+        ax.xaxis.set_major_locator(
+            MaxNLocator(integer=True)
+        )
+
+        ax.grid(alpha=0.2)
+
+        valid_counts = np.isfinite(aligned).sum(axis=0)
+
+        if np.any(valid_counts < len(run['seeds'])):
+            print(
+                field, 'valid seeds per round:',
+                list(zip(grid.tolist(), valid_counts.tolist())),
+                file=sys.stderr
+            )
+
+    axes[5].set_visible(False)
+
+    return figure
+
+
 def make_figures(run, categories=FIGURE_CATEGORIES, trajectory_seed=None):
     validate_run(run)
-    builders = dict(learning=_make_learning, ecological_violation_rate=_make_ecological_violation_rate)
+    #builders = dict(learning=_make_learning, ecological_violation_rate=_make_ecological_violation_rate)
+    builders = dict(learning=_make_learning,ecological_violation_rate=_make_ecological_violation_rate,figure6=_make_figure6)
     figures = {}
     try:
         for name in categories:

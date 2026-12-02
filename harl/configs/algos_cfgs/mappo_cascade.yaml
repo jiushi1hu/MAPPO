@@ -25,7 +25,7 @@ model:
   action_distribution: categorical
   action_bins: 100
 algo:
-  critic_mode: global  # global or per_reservoir
+  critic_mode: per_reservoir  # global or per_reservoir
   gamma: 0.995  # Discount for GAE, critic returns and return accounting; actor rows have no extra time weight.
   gae_lambda: 0.95
   share_param: true
@@ -47,6 +47,7 @@ algo:
   advantage_normalization: all_rows  # all_rows, active_rows, or none
 experiment:
   collection_mode: five_year_parallel
+  validation_years: [2020, 2021, 2022, 2023, 2024]
   evaluation_years: [1998, 1999, 1970, 1997, 2006]  # The other 55 source years are used for training.
   evaluation_labels: [extremely_wet, wet, normal, dry, extremely_dry]
   episode_mode: consecutive_training_window

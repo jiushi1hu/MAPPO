@@ -61,9 +61,6 @@ class CascadeMAPPORunner(OnPolicyMARunner):
     """One shared actor and one centralized critic with one system or five reservoir value outputs."""
 
     algorithm_name = 'mappo'
-    critic_reward_layout = 'system_reward'
-    critic_output_dim = 1
-    actor_value_channels = (0,) * 5
 
     def __init__(self, data, physical_config, algo_args, seed, episode_log=None, step_log=None,
                  periodic_window=None, training_sampler=None,

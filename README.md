@@ -151,8 +151,8 @@ relative_flow_deficit_i = max(threshold_i - release_i, 0) / threshold_i
 local_i = power_i / installed_capacity_i
           - ecological_flow_weight * relative_flow_deficit_i
           - guaranteed_output_weight * relative_output_deficit_i
-          - navigation_flow_weight * relative_navigation_deficit_i
 global = sum(power_i) / sum(installed_capacity_i)
+         - navigation_flow_weight * sum(relative_navigation_deficit_i)
 mixed_i = 0.5 * local_i + 0.5 * global
 system = 0.5 * sum(local_i) + 0.5 * global
 ```
@@ -163,7 +163,7 @@ system = 0.5 * sum(local_i) + 0.5 * global
 
 The deficit is zero for inactive thresholds and tolerance-filtered for numerical
 roundoff. Local penalties use each reservoir's own relative deficit. The global
-term measures generation only and enters system accounting once. The legacy
+term subtracts the sum of navigation deficits across enabled reservoirs and enters system accounting once. The legacy
 team metric is normalized total generation minus the sum of separately weighted mean relative deficits
 over each service’s active reservoir set. It remains separate from the learning
 reward and from the sum of mixed rewards. `--no-reward-penalties` selects a
@@ -180,12 +180,7 @@ the fixed horizon need not end on December 31.
 
 MAPPO uses one shared actor and optimizer. Each reservoir provides a local
 observation with the same feature layout. The centralized critic receives all
-five observations (110 features) and predicts one scalar system return. Each
-rollout transition contributes one system reward and one GAE advantage. The
-default normalizes that advantage across days and rollout lanes before the
-five reservoir observations are pooled for the shared actor update. The
-`active_rows` option uses transitions with at least one controllable reservoir.
-Individual mixed rewards are retained in the diagnostics.
+five observations (110 features) and predicts five mixed returns by default. GAE uses each reservoir's mixed reward and matching value channel. Advantages are normalized per reservoir over days and rollout lanes before pooling observations for the shared actor update. In this mode `active_rows` uses each reservoir's own controllable rows. Select `--critic_mode global` to train on the scalar system return.
 
 The actor uses a clipped PPO objective based on the ratio of its current action
 probability to the probability saved during collection. Forced actions have zero

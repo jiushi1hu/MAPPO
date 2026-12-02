@@ -134,7 +134,8 @@ def plot_output_paths(episode_log=None, plot_output=None, *, held_out=True):
     if stem is None:
         return {}
     path = Path(stem)
-    categories = FIGURE_CATEGORIES if held_out else ('learning', 'ecological_violation_rate')
+    #categories = FIGURE_CATEGORIES if held_out else ('learning', 'ecological_violation_rate')
+    categories = FIGURE_CATEGORIES if held_out else ('learning','ecological_violation_rate','figure6')
     return {name: path.with_name(path.stem+'_'+name+'.png') for name in categories}
 
 
@@ -257,6 +258,7 @@ def run_parallel_experiment(data, physical, config, args):
         if path.exists():
             raise ValueError('Output file already exists: '+str(path))
     evaluation_years=list(data.evaluation_years)
+    validation_years = list(data.validation_years)
     print('Checking {} training windows{} ...'.format(len(windows),
           ' and the evaluation sequence' if not args.skip_final_evaluation else ''),flush=True)
     for years in windows.values():
@@ -286,7 +288,7 @@ def run_parallel_experiment(data, physical, config, args):
         gamma=config['algo']['gamma'],action_bins=bins,seeds=config['experiment']['seeds'],
         actor_temporal_weighting='uniform_rollout_rows',
         evaluation_interval=1,
-        training_years=list(data.training_years),evaluation_source_years=evaluation_years,
+        training_years=list(data.training_years),validation_source_years=validation_years,evaluation_source_years=evaluation_years,
         window_sampling=sampling_mode,physical_config=physical,periodic_windows=[periodic_window],
         device=config['device'],train=config['train'],model=config['model'],algo=config['algo']),
         data_hashes=data.hashes),sort_keys=True,allow_nan=False))
@@ -296,9 +298,10 @@ def run_parallel_experiment(data, physical, config, args):
             config['train']['use_valuenorm']),
         learning_reward_architecture=dict(alpha=0.5,
             actor_reward=learning_objective['reward_formula'],
-            local_reward='own power / installed capacity - weighted relative ecological-flow, guaranteed-output and navigation-flow deficits; '
+            local_reward='own power / installed capacity - weighted relative ecological-flow and guaranteed-output deficits; '
                 'service costs are disabled when reward penalties are disabled',
-            system_reward='0.5 * sum(local rewards) + 0.5 * global generation reward',
+            global_reward='total power / total installed capacity - sum(weighted relative navigation-flow deficits)',
+            system_reward='0.5 * sum(local rewards) + 0.5 * global reward',
             critic=('one centralized network with one system-return output' if critic_dim == 1 else 'one centralized network with five mixed-return outputs'),
             actor_advantages=learning_objective['advantage_source'],
             advantage_normalization=learning_objective['normalization'],
@@ -307,13 +310,14 @@ def run_parallel_experiment(data, physical, config, args):
             actor_discount_scope='gamma remains in GAE, Monte Carlo returns and reward accounting; '
                 'no additional gamma**t multiplier on policy or entropy objectives',
             legacy_metrics='existing reward and compact CSV metrics retain legacy team-reward definitions; '
-                'return plots follow the declared learning objective',
+                'system and mixed returns are recorded separately',
             update_interpretation='one shared actor trained on pooled reservoir samples '
-                'using clipped PPO surrogates and common system-return advantages'),
+                'using clipped PPO surrogates and the configured actor advantages'),
         episode_horizon_days=days,parallel_environments=count,collector_backend='spawn worker processes',
         episodes_per_seed=episodes,updates_per_seed=episodes//count,
         collector_steps_per_update=days*count,collector_steps_per_seed=days*episodes,
         training_years=list(data.training_years),training_year_count=len(data.training_years),
+        validation_source_years=validation_years,validation_year_count=len(validation_years),
         evaluation_source_years=evaluation_years,evaluation_year_count=len(evaluation_years),
         evaluation_labels=list(data.evaluation_labels),training_window_starts=list(windows),
         training_window_source_years=windows,policy_source='final_training_update',
@@ -324,10 +328,10 @@ def run_parallel_experiment(data, physical, config, args):
             episode_horizon_days=PERIODIC_EVALUATION_DAYS,windows=[periodic_window],
             schedule='round 0 and after every completed training update',
             action_selection='deterministic argmax in a freshly initialized environment',
-            aggregation='one fixed median-inflow sequence shared by all seeds and rounds',
+            aggregation=('one fixed median-inflow sequence shared by all seeds and rounds','shared by all seeds and rounds'),
             violation_rate_definition='violating active reservoir-days / all active reservoir-days in the completed sequence',
             violation_rate_units='fraction (plots display percent)',
-            role='fixed training-only convergence diagnostics; held-out years are reserved for final evaluation'),
+            role='validation-only learning diagnostics;' 'held-out years are reserved for final evaluation'),
         figure_paths={name:str(path.resolve()) for name,path in figure_paths.items()},
         trajectory_diagnostics=dict(enabled=trajectory_enabled,
             scope='collected training trajectories only; one row per day, environment lane and reservoir',

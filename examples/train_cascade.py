@@ -43,11 +43,13 @@ def main(argv=None):
     parser.add_argument('--eval-interval',type=int,choices=(1,),
                         help='The evaluator runs at round 0 and after every update (interval 1)')
     parser.add_argument('--evaluation-years',nargs='+',type=int,metavar='YEAR',
-                        help='Exactly five held-out years; the other 55 years are used for training')
+                        help='Exactly five held-out years')
+    parser.add_argument('--validation-years',nargs='+',type=int,metavar='YEAR',
+                        help='Exactly five consecutive validation years')
     parser.add_argument('--seeds',nargs='+',type=int)
     parser.add_argument('--action-distribution', choices=tuple(ACTION_HEADS))
     parser.add_argument('--critic_mode', choices=('global', 'per_reservoir'),
-                        help='Centralized value for system return (default) or five reservoir mixed returns')
+                        help='Centralized value for system return or five reservoir mixed returns (default)')
     parser.add_argument('--action-bins',type=int,help='Discrete actions per reservoir (default: 100)')
     parser.add_argument('--flow-normalization', choices=('baseline', 'release_capacity'),
                         help='Use baseline forecast Z-scores or scale forecasts by source release capacity')
@@ -127,6 +129,8 @@ def main(argv=None):
         train['episode_length'] = args.episode_days
     if args.parallel_envs is not None:
         train['n_rollout_threads'] = args.parallel_envs
+    if args.validation_years is not None:
+        exp['validation_years'] = args.validation_years
     if args.evaluation_years is not None:
         exp['evaluation_years'] = args.evaluation_years
         exp.pop('evaluation_labels',None)

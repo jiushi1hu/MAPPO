@@ -37,44 +37,120 @@ def validate_service_scale(value, name):
     return scale
 
 
-def resolve_year_split(experiment):
-    """Partition all 60 source years into 55 training and five evaluation years.
 
-    The training years are the complete complement of the evaluation years.
-    Optional explicit training years must describe that same full complement;
-    partial training subsets cannot silently change the production experiment.
-    Evaluation order is retained for the representative five-year sequence.
-    """
+def resolve_year_split(experiment):
+    """Partition 60 source years into training, validation and test sets."""
+
     available = set(range(1965, 2025))
 
     def years(key, default):
         values = experiment.get(key, default)
+
         if not isinstance(values, (list, tuple)) or not values:
-            raise ValueError(key + ' must be a nonempty list of integer years')
-        if any(isinstance(y, (bool, np.bool_)) or not isinstance(y, (int, np.integer)) for y in values):
+            raise ValueError(
+                key + ' must be a nonempty list of integer years'
+            )
+
+        if any(
+            isinstance(y, (bool, np.bool_))
+            or not isinstance(y, (int, np.integer))
+            for y in values
+        ):
             raise ValueError(key + ' must contain integer years')
+
         values = tuple(int(y) for y in values)
+
         if len(set(values)) != len(values):
             raise ValueError(key + ' must contain unique years')
+
         if not set(values) <= available:
             raise ValueError(key + ' must lie within 1965--2024')
+
         return values
 
-    evaluation = years('evaluation_years', DEFAULT_EVALUATION_YEARS)
+    # 1. Final test years: Figure 7
+    evaluation = years(
+        'evaluation_years',
+        DEFAULT_EVALUATION_YEARS
+    )
+
     if len(evaluation) != 5:
-        raise ValueError('evaluation_years must contain exactly five years')
-    training = tuple(sorted(available - set(evaluation)))
-    if experiment.get('training_years') is not None and set(years('training_years', ())) != set(training):
-        raise ValueError('training_years must contain all 55 years outside evaluation_years')
+        raise ValueError(
+            'evaluation_years must contain exactly five years'
+        )
+
+    # 2. Validation years: Figure 6
+    validation = years('validation_years', ())
+
+    if len(validation) != 5:
+        raise ValueError(
+            'validation_years must contain exactly five years'
+        )
+
+    # Require chronological, consecutive validation years
+    if validation != tuple(
+        range(validation[0], validation[0] + 5)
+    ):
+        raise ValueError(
+            'Validation years must be consecutive and chronological'
+        )
+
+    # 3. Validation and test sets must be disjoint
+    if set(validation) & set(evaluation):
+        raise ValueError(
+            'Validation and test years must not overlap'
+        )
+
+    # 4. Remaining 50 years are training years
+    training = tuple(sorted(
+        available - set(validation) - set(evaluation)
+    ))
+
+    if len(training) != 50:
+        raise ValueError(
+            'Training set must contain exactly 50 years'
+        )
+
+    # Validate explicitly specified training years
+    if experiment.get('training_years') is not None:
+        specified = set(years('training_years', ()))
+
+        if specified != set(training):
+            raise ValueError(
+                'training_years must contain all 50 years '
+                'outside validation and test sets'
+            )
+
+    # Retain the original typical-year labels
     labels = experiment.get('evaluation_labels')
+
     if labels is None:
-        labels = (DEFAULT_EVALUATION_LABELS if evaluation == DEFAULT_EVALUATION_YEARS else
-                  tuple('evaluation_'+str(y) for y in evaluation))
-    if (not isinstance(labels, (list, tuple)) or len(labels) != len(evaluation) or
-            any(not isinstance(label, str) or not label.strip() for label in labels) or
-            len(set(labels)) != len(labels)):
-        raise ValueError('Require one unique nonempty evaluation label per evaluation year')
-    return dict(training_years=training, evaluation_years=evaluation, evaluation_labels=tuple(labels))
+        labels = (
+            DEFAULT_EVALUATION_LABELS
+            if evaluation == DEFAULT_EVALUATION_YEARS
+            else tuple('evaluation_' + str(y)
+                       for y in evaluation)
+        )
+
+    if (
+        not isinstance(labels, (list, tuple))
+        or len(labels) != len(evaluation)
+        or any(
+            not isinstance(label, str) or not label.strip()
+            for label in labels
+        )
+        or len(set(labels)) != len(labels)
+    ):
+        raise ValueError(
+            'Require one unique nonempty evaluation label per year'
+        )
+
+    return dict(
+        training_years=training,
+        validation_years=validation,
+        evaluation_years=evaluation,
+        evaluation_labels=tuple(labels)
+    )
 
 
 def read_csv(path):

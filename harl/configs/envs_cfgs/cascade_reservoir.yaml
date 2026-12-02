@@ -44,7 +44,7 @@ daily_level_ramp_limits:
 load_service_requirements: true
 # Applies directly to the source CSV; 1 uses the reference values.
 ecological_flow_scale: 1 #生态流量
-# Requirement-relative shortfalls averaged over each fixed active reservoir set.
+# Relative ecological and output deficits are local; navigation deficits sum system-wide.
 # Unit weights are prespecified tradeoffs, not calibrated or monetary costs.
 reward_penalties:
   enabled: true

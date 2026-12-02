@@ -169,17 +169,35 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
         raise ValueError('Evaluation actors must use one common discrete action grid')
     env = episode_environment(data, physical_config, source_years, episode_days, bins)
     used_years = list(dict.fromkeys(day.year for day in env.data.dates[env.start:env.stop]))
-    if set(used_years).issubset(data.evaluation_years):
-        phase = 'evaluation'
-    elif set(used_years).issubset(data.training_years):
-        phase = 'training_evaluation'
+    used_year_set = set(used_years)
+
+    if used_year_set.issubset(data.evaluation_years):
+
+       # Final held-out test: Figure 7
+       phase = 'evaluation'
+
+    elif used_year_set.issubset(data.validation_years):
+
+        # Independent validation: Figure 6
+        phase = 'validation_evaluation'
+
+    elif used_year_set.issubset(data.training_years):
+
+         # Optional diagnostic evaluation on training data
+         phase = 'training_evaluation'
+
     else:
-        raise ValueError('An evaluation episode cannot mix training and evaluation years')
+
+         raise ValueError(
+        'An evaluation episode cannot mix '
+        'training, validation and test years'
+         )
     initial = env.storage.copy()
     limit_metrics = DailyLimitMetrics(env)
     reward_metrics = EpisodeRewardMetrics(gamma)
     feasibility = FeasibilityRecorder(env.physics.feasibility_mode)
     energy, spill, residual = 0., 0., 0.
+    undiscounted_system_reward = 0.0
     energy_by_reservoir, spill_by_reservoir = np.zeros(5), np.zeros(5)
     action_sum, active_count = np.zeros(5), np.zeros(5)
     head_sum, head_min, head_max = np.zeros(5), np.full(5, np.inf), np.full(5, -np.inf)
@@ -202,6 +220,7 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
                 episode_step=env.index-env.start, phase=phase,
                 training_steps=training_steps), step_log)
         reward_metrics.update(row)
+        undiscounted_system_reward += float(row['system_reward'])
         feasibility.capture(row)
         energy += float(row['energy'].sum())
         spill += float(row['spill'].sum()*env.physics.dt)
@@ -236,6 +255,7 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
         raise
     result.update(reward_metrics.summary(detailed=True), **reward_metadata(data),
         reward_penalties=env.reward_settings, reward_aggregation=REWARD_AGGREGATION)
+    result['undiscounted_system_reward'] = float(undiscounted_system_reward)
     result.update(feasibility.summary())
     result['level_trajectory'] = level_trajectory_summary([feasibility])
     result.update(episode_constraint_status(completed=True, physical_feasible=True,

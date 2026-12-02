@@ -3,10 +3,11 @@ import numpy as np
 from harl.envs.cascade_reservoir.data_loader import GUARANTEED_OUTPUT_FILE, IDS, NAVIGATION_FLOW_FILE
 
 PENALTY_TERMS = ('ecological_flow', 'guaranteed_output', 'navigation_flow')
+LOCAL_PENALTY_TERMS = ('ecological_flow', 'guaranteed_output')
 REWARD_DEFINITION = 'generation_minus_mean_service_shortfalls_v4'
 LOCAL_GLOBAL_ALPHA = 0.5
-ACTOR_REWARD_DEFINITION = 'half_local_service_reward_plus_half_global_generation_v5'
-SYSTEM_REWARD_DEFINITION = 'half_sum_local_service_rewards_plus_half_global_generation_v5'
+ACTOR_REWARD_DEFINITION = 'half_local_power_ecology_output_plus_half_global_power_navigation_v6'
+SYSTEM_REWARD_DEFINITION = 'half_sum_local_power_ecology_output_plus_half_global_power_navigation_v6'
 SHORTFALL_UNITS = dict(ecological_flow='m3/s', guaranteed_output='MW', navigation_flow='m3/s')
 INTEGRAL_FIELDS = dict(ecological_flow='deficit_volume_m3', guaranteed_output='deficit_energy_mwh', navigation_flow='deficit_volume_m3')
 REWARD_AGGREGATION = 'sum(gamma**t * daily_reward), t=0 at episode start'
@@ -145,7 +146,7 @@ class OperationReward:
         self._apply_local_global(transition, local_costs)
 
     def _apply_local_global(self, transition, local_costs):
-        """Mix local generation/ecology reward with global generation.
+        """Mix local power, ecology and guaranteed output with system power and navigation.
 
         The settings and effective service thresholds are reused. Global generation
         is normalized by total installed power; the original team reward stays
@@ -155,15 +156,19 @@ class OperationReward:
         if power.shape != (len(IDS),) or not np.isfinite(power).all() or (power < 0.).any():
             raise ValueError('Local generation rewards require finite nonnegative power')
         local_generation = power/self.power_cap
-        local_penalties = sum(local_costs.values())
+        local_components = {term: local_costs[term] for term in LOCAL_PENALTY_TERMS}
+        local_penalties = sum(local_components.values())
         local = local_generation-local_penalties
-        global_reward = float(power.sum()/self.power_cap.sum())
+        global_generation = float(power.sum()/self.power_cap.sum())
+        navigation_penalties = local_costs['navigation_flow']
+        global_reward = global_generation - float(navigation_penalties.sum())
         mixed = LOCAL_GLOBAL_ALPHA*local+(1.-LOCAL_GLOBAL_ALPHA)*global_reward
         system = float(LOCAL_GLOBAL_ALPHA*local.sum()+(1.-LOCAL_GLOBAL_ALPHA)*global_reward)
         if not np.isfinite(mixed).all() or not np.isfinite(system):
             raise FloatingPointError('Non-finite local/global reward')
         transition.update(local_generation_rewards=local_generation,
-            local_reward_penalties=local_penalties, local_reward_penalty_components=local_costs,
+            local_reward_penalties=local_penalties, local_reward_penalty_components=local_components,
+            global_generation_reward=global_generation, global_navigation_penalties=navigation_penalties,
             local_rewards=local, global_reward=global_reward, mixed_rewards=mixed,
             system_reward=system)
 
@@ -185,7 +190,9 @@ class EpisodeRewardMetrics:
         self.local_reward_penalties = np.zeros(len(IDS))
         self.local_rewards = np.zeros(len(IDS))
         self.mixed_rewards = np.zeros(len(IDS))
-        self.local_penalty_components = {k: np.zeros(len(IDS)) for k in PENALTY_TERMS}
+        self.local_penalty_components = {k: np.zeros(len(IDS)) for k in LOCAL_PENALTY_TERMS}
+        self.global_generation_reward = 0.
+        self.global_navigation_penalties = np.zeros(len(IDS))
         self.undiscounted_generation_reward = 0.
         self.components = dict.fromkeys(PENALTY_TERMS,0.)
         self.by_reservoir = np.zeros(len(IDS))
@@ -221,7 +228,9 @@ class EpisodeRewardMetrics:
                 raise ValueError('Local/global episode reward components do not reconcile')
             self.global_reward += self.discount*global_reward
             self.system_reward += self.discount*system_reward
-            for term in PENALTY_TERMS:
+            self.global_generation_reward += self.discount * transition['global_generation_reward']
+            self.global_navigation_penalties += self.discount * transition['global_navigation_penalties']
+            for term in LOCAL_PENALTY_TERMS:
                 self.local_penalty_components[term] += self.discount*transition['local_reward_penalty_components'][term]
         for term in PENALTY_TERMS:
             self.components[term] += self.discount * transition.get('reward_penalty_components',{}).get(term,0.)
@@ -239,7 +248,8 @@ class EpisodeRewardMetrics:
 
     def summary(self, detailed=False):
         result = dict(gamma=self.gamma, episode_reward=self.reward, episode_generation_reward=self.generation_reward,
-                      episode_penalty=self.penalty, episode_global_reward=self.global_reward,
+                      episode_penalty=self.penalty, episode_global_generation_reward=self.global_generation_reward,
+                      episode_global_navigation_penalty=float(self.global_navigation_penalties.sum()), episode_global_reward=self.global_reward,
                       episode_system_reward=self.system_reward)
         result.update({'episode_penalty_'+k:v for k,v in self.components.items()})
         if detailed:
@@ -253,6 +263,9 @@ class EpisodeRewardMetrics:
             actor_reward_definition=ACTOR_REWARD_DEFINITION,
             system_reward_definition=SYSTEM_REWARD_DEFINITION,
             episode_global_reward=self.global_reward, episode_system_reward=self.system_reward,
+            episode_global_generation_reward=self.global_generation_reward,
+            episode_global_navigation_penalty=float(self.global_navigation_penalties.sum()),
+            episode_global_navigation_penalties_by_reservoir=self.global_navigation_penalties.tolist(),
             episode_local_generation_rewards=self.local_generation_rewards.tolist(),
             episode_local_reward_penalties=self.local_reward_penalties.tolist(),
             episode_local_rewards=self.local_rewards.tolist(), episode_mixed_rewards=self.mixed_rewards.tolist(),

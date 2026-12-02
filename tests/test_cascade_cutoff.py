@@ -132,11 +132,17 @@ class CascadeCutoffTest(unittest.TestCase):
         np.testing.assert_allclose(cb.returns[-2], cb.rewards[-1]+cb.gamma*before['next_prediction'][-1], atol=1e-6)
         writer.write_batch(runner, before)
         with trace.open() as stream:
-            last = list(csv.DictReader(stream))[-1]
+            rows = list(csv.DictReader(stream))
+        for i, row in enumerate(rows[-5:]):
+            self.assertEqual(int(row['value_channel']), i)
+            self.assertAlmostEqual(float(row['mixed_reward']), cb.rewards[-1,0,i], places=5)
+            self.assertAlmostEqual(float(row['raw_advantage']),
+                                   float(cb.returns[-2,0,i]-before['prediction'][-1,0,i]), places=5)
+        last = rows[-1]
         self.assertEqual(float(last['next_state_mask']), 0.)
         self.assertEqual(float(last['bootstrap_mask']), 1.)
         self.assertAlmostEqual(float(last['td_residual']),
-                               float(cb.returns[-2,0,0]-before['prediction'][-1,0,0]), places=5)
+                               float(cb.returns[-2,0,-1]-before['prediction'][-1,0,-1]), places=5)
         path = Path(directory.name)/'fixture.pt'
         runner.update_count = 1  # Serialization fixture; no optimization.
         save_checkpoint(runner, path)

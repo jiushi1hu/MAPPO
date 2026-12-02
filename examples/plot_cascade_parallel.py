@@ -296,6 +296,7 @@ def load_episode_log(path, *, derived_trajectory=False):
                     if derived_trajectory:
                         trajectory_png = row.get('figure_paths', {}).get('trajectories')
                     configuration['training_years'] = row.get('training_years')
+                    configuration['validation_source_years'] = row.get('validation_source_years', [])
                     configuration['evaluation_source_years'] = row.get('evaluation_source_years', [])
                     for name in ('algorithm', 'algorithm_name', 'learning_objective',
                                  'critic_reward_layout', 'actor_architecture'):
@@ -348,15 +349,41 @@ def load_episode_log(path, *, derived_trajectory=False):
                     validate_learning_evaluation(configuration, row)
                     if scenarios is None:
                         scenarios = signature
-                    training_years = configuration['training_years']
-                    held_out = set(configuration['evaluation_source_years'])
-                    for window in row['windows']:
-                        years = set(window['source_years'])
-                        if window.get('label') == 'held_out':
-                            if window['source_years'] != configuration['evaluation_source_years']:
-                                raise ValueError('Periodic held-out window differs from configured evaluation years')
-                        elif years & held_out or (training_years is not None and not years <= set(training_years)):
-                            raise ValueError('Periodic evaluation windows must use training years only')
+                        training_years = set(
+                            configuration['training_years']
+)
+
+                        validation_years = configuration[
+    'validation_source_years'
+]
+
+                        test_years = set(
+    configuration['evaluation_source_years']
+)
+
+                for window in row['windows']:
+
+                    years = set(window['source_years'])
+
+                    if window.get('label') != 'validation':
+                         raise ValueError(
+            'Periodic evaluation must use a validation window'
+        )
+
+                    if window['source_years'] != validation_years:
+                        raise ValueError(
+            'Periodic evaluation differs from configured validation years'
+        )
+
+                    if years & training_years:
+                        raise ValueError(
+            'Validation and training years overlap'
+        )
+
+                    if years & test_years:
+                        raise ValueError(
+            'Validation and test years overlap'
+        )
                     if 'gamma' in row and float(row['gamma']) != configuration['gamma']:
                         raise ValueError('Evaluator gamma differs from the run configuration')
                     evaluations.setdefault(seed, []).append(row)
