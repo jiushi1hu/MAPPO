@@ -298,7 +298,7 @@ class TrajectoryDiagnosticsWriter:
         gamma = _number(cb.gamma, 'gamma')
         if not 0. <= gamma <= 1.:
             raise ValueError('gamma must be between zero and one')
-        raw = frozen['gae_targets']-frozen['prediction']
+        raw = before['actor_raw']
         mode = advantage_mode(runner.algo_args['algo'])
         prepared = rollout_advantages(raw, mode, runner.actor_buffer)
         if len(before['distributions']) != len(IDS):
@@ -310,8 +310,9 @@ class TrajectoryDiagnosticsWriter:
             if not np.isin(active, (0., 1.)).all() or not np.array_equal(buffer.masks, masks):
                 raise ValueError('Actor masks must match complete rollout boundaries')
             channel = spec['actor_channels'][i]
-            advantage = raw[..., channel:channel+1]
-            normalized = prepared[..., channel:channel+1]
+            signal = runner.actor_advantage_channels[i]
+            advantage = raw[..., signal:signal+1]
+            normalized = prepared[..., signal:signal+1]
             # Keep the existing CSV column, with uniform temporal weight for
             # every row. Gamma is used below only in the frozen TD residual.
             time = np.ones((days, lanes, 1), dtype=np.float32)
@@ -349,6 +350,7 @@ class TrajectoryDiagnosticsWriter:
         thresholds = (None if requirements is None else
                       _array(requirements.ecological_flow_m3s, (len(IDS),), 'ecological thresholds'))
         spec = critic_reward_spec(runner, rewards.shape[-1])
+        rewards = runner.actor_rewards
         captured = np.asarray([[([row['system_reward']] if rewards.shape[-1] == 1 else row['mixed_rewards']) for row in transitions]
                                for transitions in self._transitions], dtype=np.float32)
         if not np.array_equal(rewards.astype(np.float32), captured):
@@ -363,6 +365,7 @@ class TrajectoryDiagnosticsWriter:
                 for i, reservoir in enumerate(IDS):
                     actor = actors[i]
                     channel, bins = actor['channel'], transition['action_bins']
+                    signal = runner.actor_advantage_channels[i]
                     sampled, effective = int(transition['sampled_actions'][i]), int(transition['actions'][i])
                     if actor['probabilities'].shape[-1] != bins:
                         raise ValueError('Captured and frozen-distribution action grids disagree')
@@ -390,21 +393,21 @@ class TrajectoryDiagnosticsWriter:
                         sampled_action_log_probability=float(actor['logits'][t,lane,sampled]),
                         effective_action_log_probability=None if forced else float(actor['logs'][t,lane,0]),
                         effective_action_probability=None if forced else float(np.exp(actor['logs'][t,lane,0])),
-                        entropy=float(actor['entropy'][t,lane]), learning_reward=float(rewards[t,lane,channel]),
+                        entropy=float(actor['entropy'][t,lane]), learning_reward=float(rewards[t,lane,signal]),
                         learning_reward_source=actor['learning_reward_source'], value_basis=actor['value_basis'],
                         critic_reward_layout=actor['critic_reward_layout'],
-                        own_reward_for_learning=float(rewards[t,lane,channel]),
+                        own_reward_for_learning=float(rewards[t,lane,signal]),
                         own_value_frozen=float(frozen['prediction'][t,lane,channel]),
                         own_next_value_frozen=float(frozen['next_prediction'][t,lane,channel]),
                         next_state_mask=float(masks[t+1,lane,0]),
                         bootstrap_mask=float(bootstrap_masks[t+1,lane,0]),
-                        td_residual=float(rewards[t,lane,channel]+gamma*frozen['next_prediction'][t,lane,channel]*
+                        td_residual=float(rewards[t,lane,signal]+gamma*frozen['next_prediction'][t,lane,channel]*
                                           bootstrap_masks[t+1,lane,0]-frozen['prediction'][t,lane,channel]),
-                        gae_target=float(frozen['gae_targets'][t,lane,channel]),
+                        gae_target=float(frozen['prediction'][t,lane,channel]+actor['raw'][t,lane,0]),
                         raw_advantage=float(actor['raw'][t,lane,0]),
                         normalized_advantage=float(actor['normalized'][t,lane,0]),
                         actor_advantage_estimator=actor['advantage_estimator'],
-                        realized_reward_to_go=float(frozen['mc'][t,lane,channel]),
+                        realized_reward_to_go=float(before['actor_mc'][t,lane,signal]),
                         episode_time_weight=float(actor['time'][t,lane,0]),
                         policy_objective_weight=float(actor['weights'][t,lane,0]))
                     row.update(ecological_action_diagnostics(actor['probabilities'][t,lane],
@@ -443,7 +446,8 @@ class TrajectoryDiagnosticsWriter:
             normalized_advantage_column='Actor input after configured preprocessing; raw in none mode',
             policy_objective_weight='policy active mask only',
             value_source='before_update snapshot in reward units before optimization and ValueNorm changes',
-            own_column_interpretation=('shared system reward and value repeated for each reservoir' if rewards.shape[-1] == 1 else 'own mixed reward and value'),
+            own_column_interpretation=('own mixed reward and shared system value' if runner.shared_v_per_a else
+                                       'shared system reward and value repeated for each reservoir' if rewards.shape[-1] == 1 else 'own mixed reward and value'),
             probability_source='collection_before_update; forced effective probability/log-probability are blank; '
                                'sampled probabilities and entropy are real policy measurements',
             ecological_action_scope='realized same-day bounds conditional on current upstream releases; '

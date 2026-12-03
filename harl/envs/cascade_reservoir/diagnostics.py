@@ -94,6 +94,9 @@ def before_update(runner):
         next_prediction = runner.value_normalizer.denormalize(next_prediction)
     mc = monte_carlo_returns(cb.rewards, cb.masks, cb.gamma)
     result = dict(collection_policy_update=runner.update_count,
+                actor_raw=runner.raw_actor_advantages(),
+                actor_mc=(monte_carlo_returns(runner.actor_rewards, cb.masks, cb.gamma)
+                          if runner.shared_v_per_a else mc),
                 mc=mc, prediction=prediction, next_prediction=next_prediction,
                 gae_targets=cb.returns[:-1].copy(),
                 actor_parameters=[parameter_snapshot(a.actor) for a in runner.actor],

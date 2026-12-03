@@ -218,7 +218,7 @@ def _validate_architecture(run):
             raise ValueError('learning_objective must be a mapping')
         layout = objective.get('critic_reward_layout')
         legacy_layout = layout == 'mixed_by_reservoir_then_legacy_team'
-        if layout not in ('system_reward', 'mixed_by_reservoir', 'mixed_by_reservoir_then_legacy_team'):
+        if layout not in ('system_reward', 'system_value_mixed_actor_rewards', 'mixed_by_reservoir', 'mixed_by_reservoir_then_legacy_team'):
             raise ValueError('Unsupported MAPPO learning reward layout')
         normalization = NORMALIZATION_LABELS[advantage_mode(
             settings.get('algo', {}), legacy_all_rows=not legacy_layout)]
@@ -231,6 +231,8 @@ def _validate_architecture(run):
                 reward_formula='0.5 * sum(local rewards) + 0.5 * global generation reward',
                 actor_value_channels=[0]*5,
                 normalization=SYSTEM_NORMALIZATION_LABELS[advantage_mode(settings['algo'])])
+        if layout == 'system_value_mixed_actor_rewards':
+            expected_objective.update(advantage_source='shared_v_per_a', actor_value_channels=[0]*5)
         # Earlier runs used a generation-only global term in the same layout.
         current_objective = dict(expected_objective)
         current_objective['reward_formula'] = expected_objective['reward_formula'].replace(
@@ -240,7 +242,7 @@ def _validate_architecture(run):
         if objective.get('critic_reward_layout') == 'mixed_by_reservoir_then_legacy_team':
             critic_dim = 6  # Historical runs used five mixed values plus a legacy head.
         else:
-            critic_dim = 1 if layout == 'system_reward' else 5
+            critic_dim = max(expected_objective['actor_value_channels']) + 1
     if architecture is None:  # Historical MAPPO used five independent actors.
         return
     if not isinstance(architecture, dict):
@@ -309,7 +311,12 @@ def load_run(path):
 
 #FIGURE_CATEGORIES = ('learning', 'ecological_violation_rate', 'trajectories')
 FIGURE_CATEGORIES = ('learning','ecological_violation_rate','figure6','trajectories')
-MAX_VIOLATION_EVALUATION_ROUND = 50
+
+
+def _recorded_evaluation_grid(run, grids):
+    recorded = np.unique(np.concatenate(grids))
+    interval = run['comparison_context']['shared_settings']['evaluation_interval']
+    return np.union1d(recorded, np.arange(0, recorded[-1]+1, interval))
 
 
 def _make_learning(run):
@@ -317,9 +324,7 @@ def _make_learning(run):
     from matplotlib.ticker import MaxNLocator
 
     _, histories, grids = legacy.periodic_histories(run)
-    recorded = np.unique(np.concatenate(grids))
-    interval = run['comparison_context']['shared_settings']['evaluation_interval']
-    grid = np.union1d(recorded, np.arange(0, recorded[-1]+1, interval))
+    grid = _recorded_evaluation_grid(run, grids)
     aligned = np.full((len(histories), len(grid)), np.nan)
     for index, (rounds, rows) in enumerate(zip(grids, histories)):
         aligned[index, np.searchsorted(grid, rounds)] = [
@@ -343,7 +348,7 @@ def _make_learning(run):
     else:
         ax.text(.5, .5, 'No completed evaluator returns', transform=ax.transAxes,
                 ha='center', va='center')
-    ax.set(xlabel='Evaluation round', ylabel='Evaluator return', title='Evaluator return')
+    ax.set(xlabel='Evaluation round', ylabel='Discounted system return', title='Validation system return')
     ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     ax.grid(alpha=.2)
     return figure
@@ -367,35 +372,26 @@ def _make_ecological_violation_rate(run):
     import matplotlib.pyplot as plt
     from matplotlib.ticker import MaxNLocator
 
-    _, histories, _ = legacy.periodic_histories(run)
-    settings = run['comparison_context']['shared_settings']
-    rounds = np.arange(MAX_VIOLATION_EVALUATION_ROUND + 1)
-    # Keep missing scheduled rounds as gaps and include recorded off-schedule
-    # rounds, such as the final update when it falls between scheduled rounds.
-    in_grid = rounds % settings['evaluation_interval'] == 0
+    _, histories, grids = legacy.periodic_histories(run)
+    grid = _recorded_evaluation_grid(run, grids)
     services = (('ecological_flow', 'Ecological flow', COLOR),
                 ('guaranteed_output', 'Guaranteed output', '#b45309'),
                 ('navigation_flow', 'Navigation flow', '#047857'))
-    rates = {term: np.full((len(histories), len(rounds)), np.nan) for term, _, _ in services}
+    rates = {term: np.full((len(histories), len(grid)), np.nan) for term, _, _ in services}
     for index, rows in enumerate(histories):
-        for row in rows:
-            step = row['evaluation_round']
-            if step > MAX_VIOLATION_EVALUATION_ROUND:
-                break
-            in_grid[step] = True
+        for column, row in zip(np.searchsorted(grid, grids[index]), rows):
             if row['status'] == 'ok':
                 for term, _, _ in services:
                     rate = row.get(term+'_violation_rate')
                     if rate is not None:
-                        rates[term][index, step] = 100. * float(rate)
+                        rates[term][index, column] = 100. * float(rate)
 
     figure, ax = plt.subplots(figsize=(9, 5), constrained_layout=True)
-    grid = rounds[in_grid]
     for term, label, color in services:
         mean = np.full(len(grid), np.nan)
         sd = np.full(len(grid), np.nan)
-        for i, step in enumerate(grid):
-            values = rates[term][:, step]
+        for i in range(len(grid)):
+            values = rates[term][:, i]
             values = values[np.isfinite(values)]
             if values.size:
                 mean[i] = values.mean()
@@ -411,7 +407,7 @@ def _make_ecological_violation_rate(run):
         ax.text(.5, .5, 'No recorded evaluator rates', transform=ax.transAxes,
                 ha='center', va='center')
     ax.set(xlabel='Evaluation round', ylabel='Violation rate (%)',
-           title='Service violation rates', xlim=(0, MAX_VIOLATION_EVALUATION_ROUND))
+           title='Service violation rates')
     ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     ax.grid(alpha=.2)
     return figure
@@ -481,7 +477,7 @@ def _make_figure6(run):
 
     metrics = [
         ('undiscounted_system_evaluator_return',
-         'Evaluator return', 'Return', 1.0),
+         'Undiscounted system return', 'Undiscounted return', 1.0),
 
         ('generation_TWh',
          'Total generation', 'Generation (TWh)', 1.0),

@@ -48,8 +48,8 @@ def main(argv=None):
                         help='Exactly five consecutive validation years')
     parser.add_argument('--seeds',nargs='+',type=int)
     parser.add_argument('--action-distribution', choices=tuple(ACTION_HEADS))
-    parser.add_argument('--critic_mode', choices=('global', 'per_reservoir'),
-                        help='Centralized value for system return or five reservoir mixed returns (default)')
+    parser.add_argument('--critic_mode', choices=('global', 'per_reservoir', 'shared_v_per_a'),
+                        help='Select scalar system GAE, five mixed-return values (default), or individual GAE with a shared system value')
     parser.add_argument('--action-bins',type=int,help='Discrete actions per reservoir (default: 100)')
     parser.add_argument('--flow-normalization', choices=('baseline', 'release_capacity'),
                         help='Use baseline forecast Z-scores or scale forecasts by source release capacity')

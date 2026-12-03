@@ -1,20 +1,28 @@
 """MAPPO updates on a common, frozen cascade rollout."""
-from harl.common.advantages import advantage_mode, rollout_advantages
+from harl.common.advantages import advantage_mode, rollout_advantages, shared_value_advantages
 from harl.runners.on_policy_base_runner import OnPolicyBaseRunner
 
 
 class OnPolicyMARunner(OnPolicyBaseRunner):
     """Update shared or independent MAPPO policies."""
 
-    def train(self):
-        """Use the configured actor advantage channels and a fixed-scale critic update."""
+    def raw_actor_advantages(self):
+        if self.shared_v_per_a:
+            values = self.critic_buffer.value_preds
+            if self.value_normalizer is not None:
+                values = self.value_normalizer.denormalize(values)
+            return shared_value_advantages(self.actor_rewards, values, self.critic_buffer)
         if self.value_normalizer is not None:
             advantages = self.critic_buffer.returns[:-1] - self.value_normalizer.denormalize(
                 self.critic_buffer.value_preds[:-1])
         else:
             advantages = self.critic_buffer.returns[:-1] - self.critic_buffer.value_preds[:-1]
-        advantages = rollout_advantages(advantages, advantage_mode(self.algo_args['algo']), self.actor_buffer)
-        actor_advantages = [advantages[..., channel:channel+1] for channel in self.actor_value_channels]
+        return advantages
+
+    def train(self):
+        """Pool the configured per-actor signals, then fit the separate critic targets."""
+        advantages = rollout_advantages(self.raw_actor_advantages(), advantage_mode(self.algo_args['algo']), self.actor_buffer)
+        actor_advantages = [advantages[..., channel:channel+1] for channel in self.actor_advantage_channels]
         options = {'diagnostics': True} if getattr(self, 'diagnostics_enabled', False) else {}
 
         actor_train_infos = []

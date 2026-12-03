@@ -53,15 +53,35 @@ def system_advantages(raw, mode, buffers):
 
 def learning_objective(settings):
     mode = settings.get('critic_mode', 'per_reservoir')
-    if mode not in ('global', 'per_reservoir'):
-        raise ValueError('critic_mode must be global or per_reservoir')
+    if mode not in ('global', 'per_reservoir', 'shared_v_per_a'):
+        raise ValueError('critic_mode must be global, per_reservoir or shared_v_per_a')
     if mode == 'global':
         return dict(advantage_source='common_system', critic_reward_layout='system_reward',
                     reward_formula='0.5 * sum(local rewards) + 0.5 * global reward',
                     actor_value_channels=[0]*5, normalization=SYSTEM_NORMALIZATION_LABELS[advantage_mode(settings)])
+    if mode == 'shared_v_per_a':
+        return dict(advantage_source='shared_v_per_a', critic_reward_layout='system_value_mixed_actor_rewards',
+                    reward_formula='0.5 * own local reward + 0.5 * global reward',
+                    actor_value_channels=[0]*5, normalization=NORMALIZATION_LABELS[advantage_mode(settings)])
     return dict(advantage_source='individual_mixed', critic_reward_layout='mixed_by_reservoir',
                 reward_formula='0.5 * own local reward + 0.5 * global reward',
                 actor_value_channels=list(range(5)), normalization=NORMALIZATION_LABELS[advantage_mode(settings)])
+
+
+def shared_value_advantages(rewards, values, buffer):
+    """Per-agent TD traces using the frozen scalar system value in reward units."""
+    if values.shape != (rewards.shape[0]+1, rewards.shape[1], 1):
+        raise ValueError('Shared-value advantages require one value per state and rollout lane')
+    residuals = rewards + buffer.gamma * buffer.bootstrap_masks[1:] * values[1:] - values[:-1]
+    advantages = np.empty_like(rewards)
+    trace = np.zeros_like(rewards[0])
+    decay = buffer.gamma * (buffer.gae_lambda if buffer.use_gae else 1.)
+    for t in reversed(range(len(rewards))):
+        trace = residuals[t] + decay * buffer.masks[t+1] * trace
+        if buffer.use_proper_time_limits:
+            trace = trace * buffer.bad_masks[t+1]
+        advantages[t] = trace
+    return advantages
 
 
 def rollout_advantages(raw, mode, buffers):

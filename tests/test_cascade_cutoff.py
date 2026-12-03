@@ -2,6 +2,7 @@ import csv
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import numpy as np
 from gym.spaces import Box
@@ -110,7 +111,17 @@ class CascadeCutoffTest(unittest.TestCase):
             np.testing.assert_allclose(cb.returns[0,:,0], [1., 1.])
 
     def test_worker_diagnostics_and_checkpoint(self):
+        self._check_worker_diagnostics_and_checkpoint('per_reservoir')
+
+    def test_shared_value_individual_gae(self):
+        self._check_worker_diagnostics_and_checkpoint('shared_v_per_a')
+
+    def test_system_value_shared_gae(self):
+        self._check_worker_diagnostics_and_checkpoint('global')
+
+    def _check_worker_diagnostics_and_checkpoint(self, mode):
         args, physical = load_configuration()
+        args['algo']['critic_mode'] = mode
         physical.update(partial_episode_bootstrap=True, critic_remaining_horizon=True)
         args['train'].update(episode_length=4, n_rollout_threads=1)
         args['experiment'].update(episodes=1, window_sampling='uniform')
@@ -133,19 +144,46 @@ class CascadeCutoffTest(unittest.TestCase):
         writer.write_batch(runner, before)
         with trace.open() as stream:
             rows = list(csv.DictReader(stream))
-        for i, row in enumerate(rows[-5:]):
-            self.assertEqual(int(row['value_channel']), i)
-            self.assertAlmostEqual(float(row['mixed_reward']), cb.rewards[-1,0,i], places=5)
-            self.assertAlmostEqual(float(row['raw_advantage']),
-                                   float(cb.returns[-2,0,i]-before['prediction'][-1,0,i]), places=5)
-        last = rows[-1]
-        self.assertEqual(float(last['next_state_mask']), 0.)
-        self.assertEqual(float(last['bootstrap_mask']), 1.)
-        self.assertAlmostEqual(float(last['td_residual']),
-                               float(cb.returns[-2,0,-1]-before['prediction'][-1,0,-1]), places=5)
+        shared = mode != 'per_reservoir'
+        self.assertEqual(cb.rewards.shape, (4, 1, 1 if shared else 5))
+        expected = np.zeros((4, 5))
+        for t in reversed(range(4)):
+            for i, row in enumerate(rows[5*t:5*t+5]):
+                channel = 0 if shared else i
+                self.assertEqual(int(row['value_channel']), channel)
+                self.assertEqual(report['actors'][i]['advantage_channel'], 0 if mode == 'global' else i)
+                reward = float(row['system_reward'] if mode == 'global' else row['mixed_reward'])
+                critic_reward = float(row['system_reward']) if shared else reward
+                self.assertAlmostEqual(critic_reward, cb.rewards[t,0,channel], places=5)
+                delta = reward + cb.gamma*before['next_prediction'][t,0,channel] - before['prediction'][t,0,channel]
+                expected[t,i] = delta
+                if t < 3:
+                    expected[t,i] += cb.gamma * cb.gae_lambda * expected[t+1,i]
+                self.assertAlmostEqual(float(row['td_residual']), delta, places=5)
+                self.assertAlmostEqual(float(row['raw_advantage']), expected[t,i], places=5)
+        self.assertEqual(float(rows[-1]['next_state_mask']), 0.)
+        self.assertEqual(float(rows[-1]['bootstrap_mask']), 1.)
+        if mode == 'shared_v_per_a':
+            self.assertGreater(np.ptp(expected[0]), 0.)
+            normalized = (expected-expected.mean(axis=0))/(expected.std(axis=0)+1e-5)
+            with patch.object(runner.actor[0].core, 'share_param_train', return_value={}) as actor_update, \
+                    patch.object(runner.critic, 'train') as critic_update:
+                runner.train()
+            actor_update.assert_called_once()
+            for i, advantage in enumerate(actor_update.call_args.args[1]):
+                np.testing.assert_allclose(advantage[:,0,0], normalized[:,i], atol=2e-5)
+            critic_update.assert_called_once_with(cb, runner.value_normalizer, update_normalizer_once=True)
         path = Path(directory.name)/'fixture.pt'
         runner.update_count = 1  # Serialization fixture; no optimization.
         save_checkpoint(runner, path)
         policy = load_checkpoint(path)
         self.assertTrue(policy.replay(runner.batch_source_years[0])['final_truncated'])
-        self.assertFalse(policy.replay([1970])['final_truncated'])
+        capture = Mock(spec=['write'])
+        self.assertFalse(policy.replay([1970], writer=capture)['final_truncated'])
+        if shared:
+            for call in capture.write.call_args_list[-5:]:
+                row = call.args[0]
+                self.assertEqual(row['value_channel'], 0)
+                reward = row['system_reward'] if mode == 'global' else row['mixed_reward']
+                self.assertAlmostEqual(row['learning_reward'], reward)
+                self.assertAlmostEqual(row['replay_gae_advantage'], reward-row['value'])

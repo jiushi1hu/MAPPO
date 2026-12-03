@@ -35,7 +35,7 @@ def learning_return_kind(payload):
     layout = objective.get('critic_reward_layout', payload.get('critic_reward_layout'))
     if layout == 'system_reward':
         return 'common_system'
-    if layout in ('mixed_by_reservoir', 'mixed_by_reservoir_then_legacy_team'):
+    if layout in ('system_value_mixed_actor_rewards', 'mixed_by_reservoir', 'mixed_by_reservoir_then_legacy_team'):
         return 'individual_mixed'
     source = objective.get('advantage_source')
     if source == 'individual_mixed':
@@ -349,41 +349,16 @@ def load_episode_log(path, *, derived_trajectory=False):
                     validate_learning_evaluation(configuration, row)
                     if scenarios is None:
                         scenarios = signature
-                        training_years = set(
-                            configuration['training_years']
-)
-
-                        validation_years = configuration[
-    'validation_source_years'
-]
-
-                        test_years = set(
-    configuration['evaluation_source_years']
-)
-
-                for window in row['windows']:
-
-                    years = set(window['source_years'])
-
-                    if window.get('label') != 'validation':
-                         raise ValueError(
-            'Periodic evaluation must use a validation window'
-        )
-
-                    if window['source_years'] != validation_years:
-                        raise ValueError(
-            'Periodic evaluation differs from configured validation years'
-        )
-
-                    if years & training_years:
-                        raise ValueError(
-            'Validation and training years overlap'
-        )
-
-                    if years & test_years:
-                        raise ValueError(
-            'Validation and test years overlap'
-        )
+                    for window in row['windows']:
+                        years = set(window['source_years'])
+                        if window.get('label') != 'validation':
+                            raise ValueError('Periodic evaluation must use a validation window')
+                        if window['source_years'] != configuration['validation_source_years']:
+                            raise ValueError('Periodic evaluation differs from configured validation years')
+                        if years.intersection(configuration['training_years']):
+                            raise ValueError('Validation and training years overlap')
+                        if years.intersection(configuration['evaluation_source_years']):
+                            raise ValueError('Validation and test years overlap')
                     if 'gamma' in row and float(row['gamma']) != configuration['gamma']:
                         raise ValueError('Evaluator gamma differs from the run configuration')
                     evaluations.setdefault(seed, []).append(row)

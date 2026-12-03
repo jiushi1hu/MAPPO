@@ -180,7 +180,11 @@ the fixed horizon need not end on December 31.
 
 MAPPO uses one shared actor and optimizer. Each reservoir provides a local
 observation with the same feature layout. The centralized critic receives all
-five observations (110 features) and predicts five mixed returns by default. GAE uses each reservoir's mixed reward and matching value channel. Advantages are normalized per reservoir over days and rollout lanes before pooling observations for the shared actor update. In this mode `active_rows` uses each reservoir's own controllable rows. Select `--critic_mode global` to train on the scalar system return.
+five observations (110 features) and predicts five mixed returns by default. GAE uses each reservoir's mixed reward and matching value channel. Advantages are normalized per reservoir over days and rollout lanes before pooling observations for the shared actor update. In this mode `active_rows` uses each reservoir's own controllable rows. Select `--critic_mode global` to train on the scalar system return. The third mode,
+`algo.critic_mode: shared_v_per_a` (or `--critic_mode shared_v_per_a`), fits the same scalar
+critic to system-return targets. Each reservoir computes its own TD residual from its
+mixed reward and the shared system value. Its GAE trace and advantage normalization
+are per reservoir. PPO pools all five sets of actor samples into the shared policy update.
 
 The actor uses a clipped PPO objective based on the ratio of its current action
 probability to the probability saved during collection. Forced actions have zero

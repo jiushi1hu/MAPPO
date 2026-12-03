@@ -25,7 +25,7 @@ model:
   action_distribution: categorical
   action_bins: 100
 algo:
-  critic_mode: per_reservoir  # global or per_reservoir
+  critic_mode: per_reservoir  # per_reservoir, global or shared_v_per_a
   gamma: 0.995  # Discount for GAE, critic returns and return accounting; actor rows have no extra time weight.
   gae_lambda: 0.95
   share_param: true

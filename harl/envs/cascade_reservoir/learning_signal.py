@@ -16,7 +16,7 @@ def critic_reward_spec(runner, channels):
     if channels != 1 or tuple(runner.actor_value_channels) != mapping:
         raise ValueError('Expected one shared system-return value channel')
     return dict(layout=runner.critic_reward_layout, actor_channels=mapping,
-        actor_reward_sources=('system_reward',)*runner.num_agents,
+        actor_reward_sources=(('mixed_reward' if runner.shared_v_per_a else 'system_reward'),)*runner.num_agents,
         actor_value_bases=('system_return',)*runner.num_agents,
         fitted_reward_basis='system_reward', legacy_value_available=False)
 
@@ -89,8 +89,8 @@ def learning_signal_report(runner, before, post_prediction):
         raise ValueError('Learning-signal episode lengths disagree with the rollout metadata')
     mc, old_prediction, targets, post_prediction = signals
     # Match the actual float32 training arithmetic before making float64 summaries.
-    raw_advantage = targets-old_prediction
-    mc_advantage = mc-old_prediction
+    raw_advantage = before['actor_raw']
+    mc_advantage = before['actor_mc']-old_prediction
     mode = advantage_mode(runner.algo_args['algo'])
     prepared = rollout_advantages(raw_advantage, mode, runner.actor_buffer)
     actors = []
@@ -112,24 +112,38 @@ def learning_signal_report(runner, before, post_prediction):
         if not active.any():
             objective = np.zeros_like(objective)
         channel = spec['actor_channels'][i]
-        own = slice(channel, channel+1)
+        value = slice(channel, channel+1)
+        signal = runner.actor_advantage_channels[i]
+        own = slice(signal, signal+1)
         actor_raw = raw_advantage[..., own]
         actor_mc_advantage = mc_advantage[..., own]
         training_advantage = prepared[..., own]
+        negative = objective & (actor_raw < 0.)
+        reversals = int(np.count_nonzero(negative & (training_advantage > 0.)))
         comparison = _advantage_comparison(actor_raw[objective], actor_mc_advantage[objective])
         weight_sum = float(weights[objective].sum(dtype=np.float64))
-        actors.append(dict(agent=i, value_channel=channel,
+        actors.append(dict(agent=i, value_channel=channel, advantage_channel=signal,
             learning_reward_source=spec['actor_reward_sources'][i],
             value_basis=spec['actor_value_bases'][i],
-            reward=signal_statistics(cb.rewards[..., own]),
-            pre_value=signal_statistics(old_prediction[..., own]),
-            post_value=signal_statistics(post_prediction[..., own]),
-            gae_target=signal_statistics(targets[..., own]),
-            mc_target=signal_statistics(mc[..., own]),
-            critic_mc_pre=_fit(mc[..., own], old_prediction[..., own]),
-            critic_mc_post=_fit(mc[..., own], post_prediction[..., own]),
+            reward=signal_statistics(runner.actor_rewards[..., own]),
+            pre_value=signal_statistics(old_prediction[..., value]),
+            post_value=signal_statistics(post_prediction[..., value]),
+            gae_target=signal_statistics(targets[..., value]),
+            mc_target=signal_statistics(mc[..., value]),
+            target_field_scope='gae_target and mc_target describe the fitted critic head',
+            actor_mc_return=signal_statistics(before['actor_mc'][..., own]),
+            baseline_vs_actor_mc_pre=_fit(before['actor_mc'][..., own], old_prediction[..., value]),
+            actor_return_target=signal_statistics(actor_raw + old_prediction[..., value]),
+            actor_trace_minus_mc_advantage=signal_statistics((actor_raw-actor_mc_advantage)[objective]),
+            negative_raw_objective_rows=int(negative.sum()),
+            negative_to_positive_rows=reversals,
+            negative_to_positive_fraction=(reversals/int(negative.sum()) if negative.any() else None),
+            critic_mc_pre=_fit(mc[..., value], old_prediction[..., value]),
+            critic_mc_post=_fit(mc[..., value], post_prediction[..., value]),
             controllable_rows=int(active.sum()), objective_rows=int(objective.sum()),
-            normalization_scope={'all_rows': 'common_rollout_rows', 'active_rows': ('any_controllable_reservoir_rows' if shape[2] == 1 else 'own_controllable_rows'),
+            normalization_scope={'all_rows': ('one_system_channel_all_rows' if raw_advantage.shape[2] == 1
+                                             else 'own_reservoir_channel_all_rows'),
+                                 'active_rows': ('any_controllable_reservoir_rows' if raw_advantage.shape[2] == 1 else 'own_controllable_rows'),
                                  'none': 'none'}[mode],
             actor_advantage_estimator='gae' if cb.use_gae else 'discounted_return',
             raw_advantage=comparison['gae'], training_advantage=signal_statistics(training_advantage[objective]),

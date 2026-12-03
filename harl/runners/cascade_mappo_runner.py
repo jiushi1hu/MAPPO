@@ -74,6 +74,9 @@ class CascadeMAPPORunner(OnPolicyMARunner):
         self.objective = learning_objective(args['algo'])
         self.critic_reward_layout = self.objective['critic_reward_layout']
         self.actor_value_channels = tuple(self.objective['actor_value_channels'])
+        self.shared_v_per_a = self.objective['advantage_source'] == 'shared_v_per_a'
+        self.actor_advantage_channels = (tuple(range(len(self.actor_value_channels))) if self.shared_v_per_a
+                                         else self.actor_value_channels)
         self.critic_output_dim = max(self.actor_value_channels) + 1
         self.ramp_conflict_log = ramp_conflict_log
         validate_value_normalization(args['algo']['use_clipped_value_loss'], args['train']['use_valuenorm'])
@@ -167,7 +170,7 @@ class CascadeMAPPORunner(OnPolicyMARunner):
 
     def _progress_return(self, record=None):
         """Display the actual learning objective rather than legacy accounting."""
-        global_value = self.critic_output_dim == 1
+        global_value = self.objective['advantage_source'] == 'common_system'
         episode_field = 'episode_system_reward' if global_value else 'episode_mixed_rewards'
         if record is None:
             rewards = [row['learning_rewards'][episode_field]
@@ -181,20 +184,27 @@ class CascadeMAPPORunner(OnPolicyMARunner):
     def _progress_number(value, precision=6):
         return 'unavailable' if value is None else format(value, '.'+str(precision)+'f')
 
+    def _labeled_progress_return(self, record=None):
+        label = ('discounted_system_return' if self.objective['advantage_source'] == 'common_system'
+                 else 'discounted_mean_mixed_return')
+        return label+'='+self._progress_number(self._progress_return(record))
+
 
     def _learning_reward_metadata(self):
         """Describe the actual policy target alongside preserved accounting fields."""
         algo = self.algo_args['algo']
+        global_actor = self.objective['advantage_source'] == 'common_system'
         return dict(algorithm=self.algorithm_name,
             critic_reward_layout=self.critic_reward_layout,
             actor_value_channels=list(self.actor_value_channels),
+            actor_advantage_channels=list(self.actor_advantage_channels),
             advantage_source=self.objective['advantage_source'],
-            actor_reward_sources=(['system_reward'] if self.critic_output_dim == 1 else ['mixed_reward']) * self.num_agents,
+            actor_reward_sources=(['system_reward'] if global_actor else ['mixed_reward']) * self.num_agents,
             advantage_estimator='gae' if algo.get('use_gae', True) else 'discounted_return',
             advantage_normalization=self.objective['normalization'],
-            actor_reward_definition=(SYSTEM_REWARD_DEFINITION if self.critic_output_dim == 1 else ACTOR_REWARD_DEFINITION),
+            actor_reward_definition=(SYSTEM_REWARD_DEFINITION if global_actor else ACTOR_REWARD_DEFINITION),
             mixed_reward_definition=ACTOR_REWARD_DEFINITION,
-            actor_advantages=('common system-return advantage for all reservoirs' if self.critic_output_dim == 1 else 'own mixed-return advantage'))
+            actor_advantages=('common system-return advantage for all reservoirs' if global_actor else 'own mixed-return advantage'))
 
     def _annotate_learning_rewards(self, record):
         """Add provenance to one runtime record and its learning/window summaries."""
@@ -227,6 +237,9 @@ class CascadeMAPPORunner(OnPolicyMARunner):
         self.critic_buffer = OnPolicyCriticBufferEP(
             {**args["train"], **args["model"], **args["algo"],
              'critic_output_dim': self.critic_output_dim}, env.share_observation_space[0])
+        self.actor_rewards = self.critic_buffer.rewards
+        if self.shared_v_per_a:
+            self.actor_rewards = np.empty((*self.actor_rewards.shape[:2], self.num_agents), dtype=np.float32)
         for actor in self.actor:
             actor.actor_num_mini_batch = args["algo"]["actor_num_mini_batch"]
         self.critic.critic_num_mini_batch = args["algo"]["critic_num_mini_batch"]
@@ -309,6 +322,8 @@ class CascadeMAPPORunner(OnPolicyMARunner):
                     rewards = np.asarray([[row['system_reward']] for row in transitions], dtype=np.float32)
                 else:
                     rewards = np.asarray([row['mixed_rewards'] for row in transitions], dtype=np.float32)
+                if self.shared_v_per_a:
+                    self.actor_rewards[t] = [row['mixed_rewards'] for row in transitions]
                 cb.insert(state, _t2n(values), rewards, next_masks, np.ones_like(next_masks),
                           truncated=np.asarray([r['truncated'] for r in results])[:, None])
                 forced += int((controls == 0).sum())
@@ -389,6 +404,11 @@ class CascadeMAPPORunner(OnPolicyMARunner):
             self.seed, episodes, updates), flush=True)
         try:
             self._log_record(dict(self.training_sampler.metadata(), record_type='training_sampling_plan'))
+            if self.episode_log is not None:
+                from harl.envs.cascade_reservoir.checkpoint import model_parameter_hash
+                self._log_record(dict(record_type='initial_policy', seed=self.seed, update=0,
+                    actor_sha256=model_parameter_hash(self.actor[0].actor),
+                    critic_sha256=model_parameter_hash(self.critic.critic)))
             self.periodic_evaluation()
             self._save_round_actor()
             for k in range(1, updates+1):
@@ -423,6 +443,13 @@ class CascadeMAPPORunner(OnPolicyMARunner):
                     window_start_years=self.batch_window_starts, source_years_by_episode=self.batch_source_years,
                     episode_lengths=self.batch_episode_lengths, episode_horizon_days=self.length,
                     parallel_envs=self.n_envs, ppo_epochs_max=self.algo_args['algo']['ppo_epoch'],
+                    shared_actor_optimization={key:float(actor_info[0][key]) for key in optimization_keys
+                                               if key in actor_info[0]},
+                    actor_optimization_scope='five copies of the same pooled shared-actor update',
+                    discounted_system_return_mean=self.last_reward_metrics['episode_system_reward'],
+                    discounted_mean_mixed_return=float(np.mean([record['learning_rewards']['episode_mixed_rewards']
+                        for record in self.episode_history[-self.n_envs:]])),
+                    episode_reward_mean_basis='discounted legacy team reward',
                     actor_optimization=[{key:float(info[key]) for key in optimization_keys if key in info}
                         for info in actor_info], episode_reward_mean=self.last_reward_metrics['episode_reward'],
                     episode_generation_TWh_mean=self.last_rollout['episode_energy_TWh'],
@@ -435,14 +462,17 @@ class CascadeMAPPORunner(OnPolicyMARunner):
                         actor_row['surrogate'] = {key:float(value) for key,value in info.items()
                             if key.startswith(('clipped_surrogate_','unclipped_surrogate_',
                                                'weighted_entropy_','regularized_objective_'))}
+                    report['shared_actor_update'] = dict(optimization=report['actors'][0]['optimization'],
+                        surrogate=report['actors'][0]['surrogate'],
+                        scope='pooled objective; optimization and surrogate repeated on the five actor rows')
                     self.diagnostics_history.append(report)
                     self._log_record(dict(report,record_type='training_diagnostics',seed=self.seed))
                     if self.verbose_console and (k % log_interval == 0 or k == updates):
                         print_update_window(self,min(log_interval,k))
                 if k % log_interval == 0 or k == updates:
-                    print('seed={} phase=training update={}/{} episodes={}/{} steps={} return={} generation={:.3f} TWh elapsed={:.0f}s'.format(
+                    print('seed={} phase=training update={}/{} episodes={}/{} steps={} {} generation={:.3f} TWh elapsed={:.0f}s'.format(
                         self.seed,k,updates,self.completed_episodes,episodes,self.training_steps,
-                        self._progress_number(self._progress_return()),
+                        self._labeled_progress_return(),
                         self.last_rollout['episode_energy_TWh'],time.monotonic()-self.started),flush=True)
                 self.periodic_evaluation()
                 self._save_round_actor()
@@ -491,10 +521,10 @@ class CascadeMAPPORunner(OnPolicyMARunner):
                               ('navigation_flow_violation', 'navigation_flow_violation_rate')):
             rate = record[metric]
             rates.append(label+'='+('unavailable' if rate is None else format(rate, '.2%')))
-        print('seed={} phase=evaluation update={}/{} windows={}/{} return={} {}'.format(
+        print('seed={} phase=evaluation update={}/{} windows={}/{} {} {}'.format(
             self.seed, self.update_count, total,
             record.get('completed_window_count', record.get('successful_window_count', 0)),
-            record['window_count'], self._progress_number(self._progress_return(record)),
+            record['window_count'], self._labeled_progress_return(record),
             ' '.join(rates)), flush=True)
         return record
 
@@ -556,6 +586,6 @@ class CascadeMAPPORunner(OnPolicyMARunner):
             if daily_recorder.dates else None)
         self._annotate_learning_rewards(row)
         self._log_record(row)
-        print('seed={} phase=held-out-evaluation status=completed return={}'.format(
-            self.seed, self._progress_number(self._progress_return(row))), flush=True)
+        print('seed={} phase=held-out-evaluation status=completed {}'.format(
+            self.seed, self._labeled_progress_return(row)), flush=True)
         return [row]

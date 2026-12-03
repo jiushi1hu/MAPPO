@@ -14,7 +14,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from harl.common.advantages import NORMALIZATION_LABELS, SYSTEM_NORMALIZATION_LABELS, advantage_mode
+from harl.common.advantages import NORMALIZATION_LABELS, SYSTEM_NORMALIZATION_LABELS, advantage_mode, learning_objective
+from harl.common.replay_provenance import validate_replay_sources
 from harl.common.valuenorm import ValueNorm
 from harl.envs.cascade_reservoir.data_loader import CascadeData, IDS
 from harl.envs.cascade_reservoir.episodes import episode_environment, positive_integer
@@ -99,6 +100,10 @@ def _state_copy(module):
     return result
 
 
+def model_parameter_hash(module):
+    return _state_hash(module.state_dict())
+
+
 def _state_hash(state):
     if not isinstance(state, dict) or not state:
         raise ValueError('Checkpoint model state must be a nonempty tensor mapping')
@@ -134,7 +139,7 @@ def _critic_layout(metadata):
             any(isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer))
                 for value in channels)):
         raise ValueError('Checkpoint actor value channels must identify five integer heads')
-    if layout == 'system_reward':
+    if layout in ('system_reward', 'system_value_mixed_actor_rewards'):
         expected_dimension = 1
     elif layout == 'mixed_by_reservoir':
         expected_dimension = len(IDS)
@@ -142,7 +147,7 @@ def _critic_layout(metadata):
         expected_dimension = len(IDS)+1
     else:
         raise ValueError('Unsupported checkpoint critic reward layout')
-    expected_channels = (0,)*len(IDS) if layout == 'system_reward' else tuple(range(len(IDS)))
+    expected_channels = (0,)*len(IDS) if expected_dimension == 1 else tuple(range(len(IDS)))
     if dimension != expected_dimension or tuple(channels) != expected_channels:
         raise ValueError('Checkpoint critic reward layout, dimensions and actor channels disagree')
     return layout, expected_channels, expected_dimension
@@ -234,7 +239,9 @@ def save_checkpoint(runner, path):
         metadata.update(actor_parameter_sharing=True,
                         actor_identity_features='none',
                         actor_observation_dim=raw_dim, raw_actor_observation_dim=raw_dim)
-    source = 'common_system' if runner.critic_output_dim == 1 else 'per_reservoir_mixed'
+    source = runner.objective['advantage_source']
+    if source == 'individual_mixed':
+        source = 'per_reservoir_mixed'
     estimator = 'gae' if runner.algo_args['algo'].get('use_gae', True) else 'discounted_return'
     metadata['actor_advantage_estimator'] = f'{source}_{estimator}'
     payload = dict(format=CHECKPOINT_FORMAT, version=CHECKPOINT_VERSION,
@@ -295,8 +302,7 @@ def load_checkpoint(path, data_root=None):
         settings = metadata['settings']
         if _digest(settings) != metadata['settings_sha256']:
             raise ValueError('Checkpoint effective settings hash mismatch')
-        if metadata['source_hashes'] != _source_hashes():
-            raise ValueError('Checkpoint implementation source/config hash mismatch')
+        validate_replay_sources(metadata['source_hashes'], _source_hashes())
         if metadata['reservoir_ids'] != list(IDS):
             raise ValueError('Checkpoint reservoir IDs disagree with the five-reservoir cascade')
         _, _, critic_output_dim = _critic_layout(metadata)
@@ -305,8 +311,13 @@ def load_checkpoint(path, data_root=None):
             raise ValueError('Checkpoint actor parameter sharing must be a boolean')
         args = settings['algorithm']
         layout = metadata.get('critic_reward_layout')
-        if layout in ('system_reward', 'mixed_by_reservoir'):
+        if layout in ('system_reward', 'mixed_by_reservoir', 'system_value_mixed_actor_rewards'):
+            if ('critic_mode' in args['algo'] and
+                    learning_objective(args['algo'])['critic_reward_layout'] != layout):
+                raise ValueError('Checkpoint critic layout disagrees with saved critic_mode')
             source = 'common_system' if layout == 'system_reward' else 'per_reservoir_mixed'
+            if layout == 'system_value_mixed_actor_rewards':
+                source = 'shared_v_per_a'
             estimator = 'gae' if args['algo'].get('use_gae', True) else 'discounted_return'
             if metadata.get('actor_advantage_estimator') != f'{source}_{estimator}':
                 raise ValueError('Checkpoint advantage estimator disagrees with critic layout')
@@ -478,7 +489,8 @@ class FrozenCascadePolicy:
         rows, rewards, value_history, next_value_history = [], [], [], []
         mixed_rewards, team_rewards, legacy_rewards = [], [], []
         energy, spill, residual = 0., 0., 0.
-        system_value = self.critic_reward_layout == 'system_reward'
+        system_actor = self.critic_reward_layout == 'system_reward'
+        shared_v_per_a = self.critic_reward_layout == 'system_value_mixed_actor_rewards'
         legacy_value = self.critic_reward_layout == 'mixed_by_reservoir_then_legacy_team'
         cumulative_deficit = np.zeros(len(IDS))
         energy_by, spill_by = np.zeros(5), np.zeros(5)
@@ -507,7 +519,7 @@ class FrozenCascadePolicy:
             energy_by += transition['energy']
             spill_by += transition['spill']*env.physics.dt
             residual = max(residual, float(np.abs(transition['residual']).max()))
-            if system_value:
+            if system_actor:
                 rewards.append(np.array([transition['system_reward']]))
             elif legacy_value:
                 rewards.append(np.r_[transition['mixed_rewards'], transition['reward']])
@@ -520,7 +532,7 @@ class FrozenCascadePolicy:
             legacy_rewards.append(float(transition['reward']))
             for i, name in enumerate(IDS):
                 channel = self.actor_value_channels[i]
-                learning_reward = rewards[-1][channel]
+                learning_reward = rewards[-1][i if shared_v_per_a else channel]
                 td = float(learning_reward+self.gamma*next_values[channel]-values[channel])
                 distribution = distributions[i]
                 shortfalls = transition.get('service_shortfalls')
@@ -543,7 +555,7 @@ class FrozenCascadePolicy:
                     mixed_reward=float(transition['mixed_rewards'][i]), system_reward=float(transition['system_reward']),
                     legacy_team_reward=float(transition['reward']),
                     critic_reward_layout=self.critic_reward_layout, value_channel=channel,
-                    value_basis='system_return' if system_value else 'own_mixed_reward',
+                    value_basis='system_return' if self.critic_output_dim == 1 else 'own_mixed_reward',
                     learning_reward=float(learning_reward), value=float(values[channel]),
                     next_value=float(next_values[channel]), td_residual=td,
                     realized_learning_reward_to_go=0., replay_gae_target=0., replay_gae_advantage=0.,
@@ -582,9 +594,9 @@ class FrozenCascadePolicy:
                     cumulative_deficit[i] += deficit
                 row['cumulative_ecological_deficit_m3'] = cumulative_deficit[i] if deficit is not None else None
                 rows.append(row)
-        remaining = np.zeros(self.critic_output_dim)
+        remaining = np.zeros_like(rewards[0])
         remaining_mixed, remaining_team, remaining_legacy = np.zeros(len(IDS)), 0., 0.
-        replay_gae = np.zeros(self.critic_output_dim)
+        replay_gae = np.zeros_like(rewards[0])
         for t in reversed(range(days)):
             remaining = rewards[t]+self.gamma*remaining
             remaining_mixed = mixed_rewards[t]+self.gamma*remaining_mixed
@@ -594,9 +606,10 @@ class FrozenCascadePolicy:
             replay_gae = delta+self.gamma*self.gae_lambda*replay_gae
             for i in range(5):
                 row, channel = rows[5*t+i], self.actor_value_channels[i]
-                row['realized_learning_reward_to_go'] = float(remaining[channel])
-                row['replay_gae_advantage'] = float(replay_gae[channel])
-                row['replay_gae_target'] = float(replay_gae[channel]+value_history[t][channel])
+                signal = i if shared_v_per_a else channel
+                row['realized_learning_reward_to_go'] = float(remaining[signal])
+                row['replay_gae_advantage'] = float(replay_gae[signal])
+                row['replay_gae_target'] = float(replay_gae[signal]+value_history[t][channel])
                 row['realized_system_reward_to_go'] = float(remaining_team)
                 row['realized_mixed_reward_to_go'] = float(remaining_mixed[i])
                 row['realized_legacy_team_reward_to_go'] = float(remaining_legacy)
@@ -612,10 +625,11 @@ class FrozenCascadePolicy:
         totals.update(episode_constraint_status(completed=True, physical_feasible=True,
             service_shortfalls=totals['service_shortfalls']))
         totals['mixed_reward_definition'] = totals['actor_reward_definition']
-        if system_value:
+        if system_actor:
             totals['actor_reward_definition'] = totals['system_reward_definition']
-        totals['advantage_source'] = 'common_system' if system_value else 'individual_mixed'
-        labels = SYSTEM_NORMALIZATION_LABELS if system_value else NORMALIZATION_LABELS
+        totals['advantage_source'] = ('shared_v_per_a' if shared_v_per_a else
+                                      'common_system' if system_actor else 'individual_mixed')
+        labels = SYSTEM_NORMALIZATION_LABELS if system_actor else NORMALIZATION_LABELS
         totals['advantage_normalization'] = labels[
             advantage_mode(self.metadata['settings']['algorithm']['algo'])]
         return dict(status='ok', phase=phase, seed=self.metadata['seed'],
@@ -624,6 +638,7 @@ class FrozenCascadePolicy:
             episode_horizon_days=days, completed_steps=days, final_truncated=training_cutoff,
             critic_reward_layout=self.critic_reward_layout, critic_output_dim=self.critic_output_dim,
             actor_value_channels=list(self.actor_value_channels),
+            actor_advantage_channels=(list(range(len(IDS))) if shared_v_per_a else list(self.actor_value_channels)),
             start_date=env.data.dates[0].isoformat(), end_date=env.data.dates[-1].isoformat(),
             energy_MWh=energy, energy_TWh=energy/1e6, spill_volume_m3=spill,
             energy_by_reservoir_TWh=(energy_by/1e6).tolist(),
@@ -636,6 +651,7 @@ class FrozenCascadePolicy:
             action_overrides=[dict(episode_step=int(step), reservoir=name, action_index=int(index))
                               for (step, name), index in sorted(overrides.items())],
             trace_rows=len(rows), value_interpretation='saved frozen critic in reward units; '
-                'value_basis and value_channel identify the actual training reward; '
+                'value_basis and value_channel identify the critic target; learning_reward feeds actor TD; '
+                'replay_gae_target is the actor trace plus its baseline; '
                 'mixed/system/legacy Monte Carlo accounting is independent of critic heads; '
                 'replay GAE uses this evaluation trajectory and does not reconstruct training advantages')
