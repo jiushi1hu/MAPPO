@@ -157,6 +157,7 @@ def joint_shared_actor_batch(core, buffers, own_advantages, num_agents, *, advan
 
     joint = OnPolicyActorBuffer(dict(episode_length=days, n_rollout_threads=lanes*num_agents),
                                 core.obs_space, core.act_space)
+    joint.agents_per_transition = num_agents
     joint.obs = np.concatenate([buffer.obs for buffer in buffers], axis=1)
     for name in ('actions', 'action_log_probs', 'masks', 'active_masks'):
         setattr(joint, name, np.concatenate([getattr(buffer, name) for buffer in buffers], axis=1))

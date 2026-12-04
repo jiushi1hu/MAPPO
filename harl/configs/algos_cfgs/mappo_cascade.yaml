@@ -30,20 +30,20 @@ algo:
   gae_lambda: 0.95
   share_param: true
   ppo_epoch: 10
-  critic_epoch: 5
-  actor_num_mini_batch: 1  # Keep every row of the 1825 x 6 rollout.
-  critic_num_mini_batch: 1
+  critic_epoch: 10
+  actor_num_mini_batch: 6  # 1,825 joint transitions per minibatch.
+  critic_num_mini_batch: 6
   clip_param: 0.2
   use_clipped_value_loss: false
   use_huber_loss: false
   huber_delta: 10.0
   value_loss_coef: 0.6 #原来1
   use_max_grad_norm: true
-  max_grad_norm: 0.5
+  max_grad_norm: 10 #0.5
   use_gae: true
   use_policy_active_masks: true
   action_aggregation: prod
-  entropy_coef: 0.01 #原来是0.001
+  entropy_coef: 0.016 #原来是0.001
   advantage_normalization: all_rows  # all_rows, active_rows, or none
 experiment:
   collection_mode: five_year_parallel

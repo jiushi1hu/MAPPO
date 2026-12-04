@@ -10,9 +10,9 @@ from harl.envs.cascade_reservoir.episodes import (
 from harl.envs.cascade_reservoir.level_ramp import (
     RAMP_LEVEL_TOLERANCE_M, daily_level_ramp_limits)
 
-ACTOR_OBSERVATION_LAYOUT = 'cascade_local_upstream_downstream_system_v9'
-CRITIC_STATE_LAYOUT = 'concatenated_five_actor_observations_v3'
-HORIZON_CRITIC_LAYOUT = 'concatenated_five_actor_observations_with_remaining_horizon_v2'
+ACTOR_OBSERVATION_LAYOUT = 'cascade_local_upstream_downstream_system_v10'
+CRITIC_STATE_LAYOUT = 'concatenated_five_actor_observations_v4'
+HORIZON_CRITIC_LAYOUT = 'concatenated_five_actor_observations_with_remaining_horizon_v3'
 
 # The order is a public data contract. Keep it identical for every reservoir.
 ACTOR_OBSERVATION_FEATURES = (
@@ -29,6 +29,7 @@ ACTOR_OBSERVATION_FEATURES = (
     'actual_total_release_fraction_of_release_capacity',
     'actual_turbine_release_fraction_of_turbine_capacity',
     'actual_power_fraction_of_installed_capacity',
+    'previous_realized_normalized_action',
     'upstream_water_level_fraction',
     'upstream_actual_release_fraction_of_release_capacity',
     'upstream_next7d_mean_incremental_inflow_forecast_standardized',
@@ -37,7 +38,6 @@ ACTOR_OBSERVATION_FEATURES = (
     'total_storage_fraction_of_combined_normal_storage',
     'total_power_fraction_of_total_installed_capacity',
     'flood_season_indicator',
-    'guaranteed_output_fraction_of_installed_capacity',
 )
 ACTOR_OBSERVATION_SIZE = len(ACTOR_OBSERVATION_FEATURES)
 CRITIC_STATE_SIZE = len(IDS) * ACTOR_OBSERVATION_SIZE
@@ -71,7 +71,7 @@ def _level_curve(data, storage):
 
 
 def actor_observations_from_components(data, level_limits, storage, previous_release,
-        previous_requested_action, previous_power, previous_turbine, index, *, flow_observation_scale=1.,
+        previous_requested_action, previous_realized_action, previous_power, previous_turbine, index, *, flow_observation_scale=1.,
         flow_normalization="baseline"):
     """Build the 22-feature layout from decision-time components.
 
@@ -90,11 +90,11 @@ def actor_observations_from_components(data, level_limits, storage, previous_rel
     index = np.asarray(index, dtype=np.int64).reshape(-1)
     if index.shape != (rows,):
         raise ValueError('Observation index must have one entry per storage row')
-    fields = (previous_release, previous_requested_action, previous_power, previous_turbine)
+    fields = (previous_release, previous_requested_action, previous_realized_action, previous_power, previous_turbine)
     arrays = [np.asarray(value, dtype=np.float64) for value in fields]
     if any(value.shape != storage.shape or not np.isfinite(value).all() for value in arrays):
         raise ValueError('Observation components must be finite (rows, 5) matrices')
-    previous_release, previous_requested_action, previous_power, previous_turbine = arrays
+    previous_release, previous_requested_action, previous_realized_action, previous_power, previous_turbine = arrays
     if ((previous_requested_action < 0.) | (previous_requested_action > 1.)).any():
         raise ValueError('Previous requested actions must be normalized to [0, 1]')
 
@@ -153,19 +153,19 @@ def actor_observations_from_components(data, level_limits, storage, previous_rel
         observations[:, i, 10] = release_fraction[:, i]
         observations[:, i, 11] = turbine_fraction[:, i]
         observations[:, i, 12] = power_fraction[:, i]
+        observations[:, i, 13] = previous_realized_action[:, i]
         if i:
-            observations[:, i, 13] = (levels[:, i-1]-level_min[i-1])/level_span[i-1]
-            observations[:, i, 14] = release_fraction[:, i-1]
-            observations[:, i, 15] = forecast_feature[:, i-1]
+            observations[:, i, 14] = (levels[:, i-1]-level_min[i-1])/level_span[i-1]
+            observations[:, i, 15] = release_fraction[:, i-1]
+            observations[:, i, 16] = forecast_feature[:, i-1]
         if i < len(IDS)-1:
-            observations[:, i, 16] = (levels[:, i+1]-level_min[i+1])/level_span[i+1]
-            observations[:, i, 17] = remaining_ratio[:, i+1]
+            observations[:, i, 17] = (levels[:, i+1]-level_min[i+1])/level_span[i+1]
+            observations[:, i, 18] = remaining_ratio[:, i+1]
         else:
-            observations[:, i, 17] = 1.
-        observations[:, i, 18] = system_storage
-        observations[:, i, 19] = system_power
-        observations[:, i, 20] = flood
-        observations[:, i, 21] = data.guaranteed_output_mw[i]/data.power_cap[i]
+            observations[:, i, 18] = 1.
+        observations[:, i, 19] = system_storage
+        observations[:, i, 20] = system_power
+        observations[:, i, 21] = flood
     observations = observations.astype(np.float32)
     if not np.isfinite(observations).all():
         raise FloatingPointError('Non-finite reservoir actor observations')
@@ -192,6 +192,7 @@ class CascadeReservoirEnv:
                         forecast=('issued next-7-day mean incremental inflow, training-year standardized'
                                   if self.flow_normalization == 'baseline' else
                                   'flow_observation_scale * issued forecast / source release capacity'),
+                        previous_realized_action='previous executed release normalized by its action-date CSV bounds, unclipped; zero at reset',
                         release='actual total release / release capacity',
                         turbine='actual turbine release / turbine capacity',
                         power='actual power / installed capacity',
@@ -356,6 +357,7 @@ class CascadeReservoirEnv:
         self.storage = storage
         self.previous_release = np.zeros(5)
         self.previous_requested_action = np.zeros(5)
+        self.previous_realized_action = np.zeros(5)
         self.previous_power = np.zeros(5)
         self.previous_turbine = np.zeros(5)
         self.last_transition = None
@@ -385,7 +387,8 @@ class CascadeReservoirEnv:
     def _decision_observations(self, data, limits, index):
         return actor_observations_from_components(data, limits,
             self.storage[None], self.previous_release[None],
-            self.previous_requested_action[None], self.previous_power[None], self.previous_turbine[None],
+            self.previous_requested_action[None], self.previous_realized_action[None],
+            self.previous_power[None], self.previous_turbine[None],
             np.asarray([index], dtype=np.int64), flow_observation_scale=self.flow_observation_scale,
             flow_normalization=self.flow_normalization)[0]
 
@@ -456,6 +459,7 @@ class CascadeReservoirEnv:
         self.storage = result['storage_end'].copy()
         self.previous_release = result['release'].copy()
         self.previous_requested_action = normalized.copy()
+        self.previous_realized_action = result['realized_action'].copy()
         self.previous_power = result['power'].copy()
         self.previous_turbine = result['turbine'].copy()
         self.index += 1

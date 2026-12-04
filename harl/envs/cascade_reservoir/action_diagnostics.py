@@ -64,7 +64,7 @@ class CorrectionDiagnostics:
         upper = zmax if limits is None else limits.level_upper[source_index]
         level_fraction = np.divide(levels-lower, upper-lower, out=np.full(len(IDS), np.nan),
                                    where=upper > lower)
-        flood = 6 <= day.month <= 9  # Same season definition as actor feature 21.
+        flood = 6 <= day.month <= 9  # Same season definition as actor feature 22.
         low_level = np.where(np.isfinite(level_fraction),
                              (levels >= lower-1e-8) & (levels <= lower+.05*(upper-lower)+1e-8), np.nan)
         components = row['local_reward_penalty_components']

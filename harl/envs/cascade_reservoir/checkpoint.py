@@ -33,7 +33,7 @@ from harl.models.value_function_models.v_net import VNet
 
 ROOT = Path(__file__).resolve().parents[3]
 CHECKPOINT_FORMAT = 'cascade_reservoir_inference'
-CHECKPOINT_VERSION = 6
+CHECKPOINT_VERSION = 7
 REPLAY_TRACE_FIELDS = (
     'phase', 'seed', 'policy_update', 'episode_step', 'date', 'reservoir',
     'policy_action_index', 'command_action_index', 'effective_action_index',
@@ -290,6 +290,8 @@ def load_checkpoint(path, data_root=None):
     payload = torch.load(Path(path), **kwargs)
     if not isinstance(payload, dict) or payload.get('format') != CHECKPOINT_FORMAT:
         raise ValueError('Unsupported cascade inference checkpoint format/version')
+    if payload.get('version') == 6:
+        raise ValueError('Version 6 used the guaranteed-output observation layout; replay with its original revision')
     if payload.get('version') == 5:
         raise ValueError('Version 5 includes February 29; replay with its original calendar revision')
     if payload.get('version') == 4:

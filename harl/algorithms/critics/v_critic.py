@@ -186,6 +186,7 @@ class VCritic:
         train_info["value_loss"] = 0
         train_info["critic_grad_norm"] = 0
 
+        num_updates = 0
         for _ in range(self.critic_epoch):
             data_generator = critic_buffer.feed_forward_generator_critic(
                 self.critic_num_mini_batch
@@ -197,14 +198,15 @@ class VCritic:
                     update_normalizer=not update_normalizer_once
                 )
 
+                num_updates += 1
                 train_info["value_loss"] += value_loss.item()
                 train_info["critic_grad_norm"] += critic_grad_norm
 
-        num_updates = self.critic_epoch * self.critic_num_mini_batch
 
         for k, _ in train_info.items():
             train_info[k] /= num_updates
 
+        train_info["optimizer_steps"] = num_updates
         return train_info
 
     def prep_training(self):

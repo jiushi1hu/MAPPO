@@ -17,6 +17,7 @@ class OnPolicyActorBuffer:
         """
         self.episode_length = args["episode_length"]
         self.n_rollout_threads = args["n_rollout_threads"]
+        self.agents_per_transition = 1
 
         obs_shape = get_shape_from_obs_space(obs_space)
 
@@ -77,7 +78,9 @@ class OnPolicyActorBuffer:
 
         # get episode_length, n_rollout_threads, mini_batch_size
         episode_length, n_rollout_threads = self.actions.shape[0:2]
-        batch_size = n_rollout_threads * episode_length
+        # Shared buffers concatenate all environment lanes of each reservoir.
+        lanes = n_rollout_threads // self.agents_per_transition
+        batch_size = lanes * episode_length
         if (isinstance(actor_num_mini_batch, (bool, np.bool_)) or
                 not isinstance(actor_num_mini_batch, (int, np.integer)) or actor_num_mini_batch < 1):
             raise ValueError('Actor minibatch count must be a positive integer')
@@ -106,6 +109,11 @@ class OnPolicyActorBuffer:
         advantages = advantages.reshape(-1, 1)
 
         for indices in sampler:
+            if self.agents_per_transition > 1:
+                times, envs = np.divmod(indices, lanes)
+                first = times*n_rollout_threads + envs
+                offsets = lanes*np.arange(self.agents_per_transition)
+                indices = (first[:, None] + offsets).ravel()
             # obs shape: 
             # (episode_length * n_rollout_threads, *obs_shape) --> (mini_batch_size, *obs_shape)
             obs_batch = obs[indices]

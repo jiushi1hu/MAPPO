@@ -96,8 +96,8 @@ def read_arm(directory, mode):
         raise ValueError(f'{mode}: incorrect mode or year split')
     expected = {
         'algo': dict(gamma=.99, gae_lambda=.95, advantage_normalization='all_rows',
-                     use_gae=True, share_param=True, ppo_epoch=10, critic_epoch=5,
-                     actor_num_mini_batch=1, critic_num_mini_batch=1, clip_param=.2, entropy_coef=.01),
+                     use_gae=True, share_param=True, ppo_epoch=10, critic_epoch=10,
+                     actor_num_mini_batch=6, critic_num_mini_batch=6, clip_param=.2, entropy_coef=.01),
         'model': dict(action_bins=100, action_distribution='categorical', lr=.0005, critic_lr=.0005),
         'train': dict(episode_length=1825, n_rollout_threads=6, use_valuenorm=True),
         'experiment': dict(episodes=600, seeds=list(SEEDS), window_sampling='coverage_balanced',

@@ -26,6 +26,7 @@ VOLUME_CRITIC_STATE_LAYOUT = 'system_storage_inflow_release_limits_forecasts_tar
 TARGET_CRITIC_STATE_LAYOUT = 'system_storage_inflow_release_limits_next7d_forecasts_terminal_targets_v1'
 CASCADE_OBSERVATION_LAYOUTS = {
     'cascade_local_upstream_downstream_system_v7': ('concatenated_five_actor_observations_v1', 22, 110),
+    'cascade_local_upstream_downstream_system_v10': ('concatenated_five_actor_observations_v4', 22, 110),
     'cascade_local_upstream_downstream_system_v9': ('concatenated_five_actor_observations_v3', 22, 110),
     'cascade_local_upstream_downstream_system_v8': ('concatenated_five_actor_observations_v2', 21, 105),
 }
@@ -172,10 +173,14 @@ def _observation_dimensions(run):
         expected_critic, raw_dim, state_size = CASCADE_OBSERVATION_LAYOUTS[actor_layout]
         if not has_forecast:
             raise ValueError('The cascade actor observation layout requires the inflow forecast input hash')
-        if (expected_critic in ('concatenated_five_actor_observations_v2', 'concatenated_five_actor_observations_v3') and
+        horizon_layouts = {
+            'concatenated_five_actor_observations_v2': 'concatenated_five_actor_observations_with_remaining_horizon_v1',
+            'concatenated_five_actor_observations_v3': 'concatenated_five_actor_observations_with_remaining_horizon_v2',
+            'concatenated_five_actor_observations_v4': 'concatenated_five_actor_observations_with_remaining_horizon_v3',
+        }
+        if (expected_critic in horizon_layouts and
                 run['comparison_context']['shared_settings']['physical_config'].get('critic_remaining_horizon', False)):
-            expected_critic = ('concatenated_five_actor_observations_with_remaining_horizon_v2' if raw_dim == 22 else
-                              'concatenated_five_actor_observations_with_remaining_horizon_v1')
+            expected_critic = horizon_layouts[expected_critic]
             state_size += 1
         if critic_layout != expected_critic:
             raise ValueError('The cascade actor observation layout requires the matching critic state layout')

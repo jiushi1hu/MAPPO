@@ -174,7 +174,7 @@ generation-only objective while all service violation counts remain observable.
 The main settings are in `harl/configs/algos_cfgs/mappo_cascade.yaml` and physical
 settings in `harl/configs/envs_cfgs/cascade_reservoir.yaml`. Defaults are six
 process-parallel episodes per update, 1,825 daily transitions per episode,
-300 episodes per seed, gamma 0.995, GAE lambda 0.95 and five actor/critic epochs.
+300 episodes per seed, gamma 0.995, GAE lambda 0.95 and ten actor/critic epochs. Each epoch shuffles the 10,950 joint transitions into six minibatches of 1,825. Each actor minibatch includes all five reservoir rows per transition.
 The default performs 50 updates per seed. Each source year contributes 365
 dispatch steps. February 28 is followed by March 1, with storage carried forward.
 The five-year evaluation ends on December 31 of the fifth selected year.
