@@ -85,8 +85,12 @@ class CascadeCutoffTest(unittest.TestCase):
                     self.assertEqual(shared[0,-1], 0.)
 
     def test_split_isolation(self):
-        self.assertEqual(training_windows(self.data), training_windows(self.data, require_successor=True))
-        for years, days in (([1969], 365), ([1970], 3), ([1965, 1967], 366), ([2024], 366)):
+        self.assertTrue(set(training_windows(self.data, require_successor=True)) <= set(training_windows(self.data)))
+        for year in range(self.data.start_year, self.data.end_year+1):
+            first, stop = self.data.indices(year, year)
+            self.assertEqual(stop-first, 365)
+            self.assertFalse(any((d.month, d.day) == (2, 29) for d in self.data.dates[first:stop]))
+        for years, days in (([1969], 365), ([1970], 3), ([1965, 1967], 366), ([2024], 365)):
             with self.assertRaisesRegex(ValueError, 'training successor'):
                 episode_environment(self.data, self.physical, years, days, training_cutoff=True)
 
@@ -151,6 +155,17 @@ class CascadeCutoffTest(unittest.TestCase):
             for i, row in enumerate(rows[5*t:5*t+5]):
                 channel = 0 if shared else i
                 self.assertEqual(int(row['value_channel']), channel)
+                command = int(row['sampled_action_index'])
+                self.assertEqual(command, int(runner.actor_buffer[i].actions[t,0,0]))
+                self.assertEqual(runner.actor_buffer[i].active_masks[t,0,0], 1.)
+                self.assertAlmostEqual(float(row['sampled_action_log_probability']),
+                                       runner.actor_buffer[i].action_log_probs[t,0,0], places=5)
+                lo, hi = float(row['mapping_min_m3s']), float(row['mapping_max_m3s'])
+                a = command/(runner.action_bins-1)
+                self.assertAlmostEqual(float(row['target_release_m3s']), lo+a*(hi-lo))
+                realized = (float(row['release_m3s'])-lo)/(hi-lo)
+                self.assertAlmostEqual(float(row['realized_action']), realized)
+                self.assertAlmostEqual(float(row['correction_penalty']), -max(0., abs(realized-a)-.03))
                 self.assertEqual(report['actors'][i]['advantage_channel'], 0 if mode == 'global' else i)
                 reward = float(row['system_reward'] if mode == 'global' else row['mixed_reward'])
                 critic_reward = float(row['system_reward']) if shared else reward

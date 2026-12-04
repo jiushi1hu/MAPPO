@@ -9,7 +9,7 @@ import torch
 from harl.envs.cascade_reservoir.data_loader import IDS
 #from harl.envs.cascade_reservoir.episodes import positive_integer, training_windows
 #from harl.envs.cascade_reservoir.episodes import (EpisodeData, positive_integer)
-from harl.envs.cascade_reservoir.episodes import (EpisodeData, positive_integer, training_windows)
+from harl.envs.cascade_reservoir.episodes import (DEFAULT_ACTION_BINS, EpisodeData, positive_integer, training_windows)
 from harl.envs.cascade_reservoir.evaluation import (
     STANDARDIZED_EVALUATION_FIELDS, evaluate_policy, episode_constraint_status)
 from harl.envs.cascade_reservoir.storage_accounting import storage_change_summary
@@ -222,7 +222,7 @@ def _preserve_training_state(actors):
 
 
 def evaluate_periodic_policy(actors, data, physical_config, *, seed, evaluation_round,
-                             training_steps, window, gamma):
+                             training_steps, window, gamma, correction_diagnostics=None):
     """Evaluate the current policy in a fresh environment without training it."""
     if (isinstance(evaluation_round, (bool, np.bool_)) or
             not isinstance(evaluation_round, (int, np.integer)) or evaluation_round < 0):
@@ -232,15 +232,26 @@ def evaluate_periodic_policy(actors, data, physical_config, *, seed, evaluation_
         raise ValueError('training_steps must be a nonnegative integer')
     gamma = validate_discount_factor(gamma)
     _validate_window(data, window)
-    metrics = _EVALUATION_METRICS + _VIOLATION_METRICS
+    correction_metrics = ('action_violation_rate', 'action_violation_days_by_reservoir',
+                          'action_violation_rates_by_reservoir', 'discounted_correction_penalty_by_reservoir')
+    metrics = _EVALUATION_METRICS + _VIOLATION_METRICS + correction_metrics
     result = dict(window, seed=int(seed), evaluation_round=int(evaluation_round),
                   status='ok', failure=None)
+    bins = actors[0].args.get('action_bins', DEFAULT_ACTION_BINS)
+    action_counts = np.zeros((len(IDS), bins), dtype=np.int64)
+    reservoir_indices = np.arange(len(IDS))
+
+    def count_commands(actions):
+        # One original categorical command per reservoir, before dispatch.
+        action_counts[reservoir_indices, np.asarray(actions, dtype=np.intp)] += 1
+
     try:
         with _preserve_training_state(actors):
             measured = evaluate_policy(actors, data, physical_config, seed=int(seed),
                 episode=int(evaluation_round), training_steps=int(training_steps),
                 gamma=gamma, source_years=window['source_years'],
-                episode_days=window['episode_horizon_days'], deterministic=True)
+                episode_days=window['episode_horizon_days'], deterministic=True,
+                action_observer=count_commands, correction_diagnostics=correction_diagnostics)
     except InfeasibleCascade as exc:
         progress = getattr(exc, 'evaluation_progress', {})
         result.update({metric: None for metric in metrics})
@@ -256,6 +267,7 @@ def evaluate_periodic_policy(actors, data, physical_config, *, seed, evaluation_
             result['partial_storage_m3'], prefix='partial_'))
     else:
         result.update({metric: measured[metric] for metric in STANDARDIZED_EVALUATION_FIELDS})
+        result.update({key: measured[key] for key in correction_metrics})
         result.update(evaluator_return=measured['episode_reward'],
             system_evaluator_return=measured['episode_system_reward'],
             undiscounted_system_evaluator_return=measured['undiscounted_system_reward'],
@@ -278,6 +290,8 @@ def evaluate_periodic_policy(actors, data, physical_config, *, seed, evaluation_
         result.update(_violation_metrics(measured['service_shortfalls']))
 
     completed = result['status'] == 'ok'
+    if correction_diagnostics is not None:
+        correction_diagnostics.finish(seed, evaluation_round, result['status'])
     constraint_status = episode_constraint_status(completed=completed, physical_feasible=completed,
         service_shortfalls=result['service_shortfalls'])
     result.update(constraint_status)
@@ -285,7 +299,8 @@ def evaluate_periodic_policy(actors, data, physical_config, *, seed, evaluation_
         seed=int(seed), evaluation_round=int(evaluation_round), training_steps=int(training_steps),
         status=result['status'], window_count=1, successful_window_count=int(completed),
         completed_window_count=int(completed), gamma=gamma, deterministic=True,
-        reservoir_ids=list(IDS), evaluator_return_aggregation=REWARD_AGGREGATION,
+        reservoir_ids=list(IDS), policy_action_counts=action_counts.tolist(),
+        evaluator_return_aggregation=REWARD_AGGREGATION,
         scenario_aggregation='one fixed evaluation sequence',
         violation_rate_definition='violating active reservoir-days / all active reservoir-days; '
             'undiscounted and independent of reward weights and shortfall magnitudes',

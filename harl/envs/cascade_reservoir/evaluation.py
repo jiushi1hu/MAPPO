@@ -152,7 +152,7 @@ def _attach_evaluation_progress(error, env, rewards, energy):
 def evaluate_policy(actors, data, physical_config, seed, episode, training_steps, *,
                     gamma, source_years, episode_days=DEFAULT_EPISODE_DAYS,
                     deterministic=True, diagnostics=False, step_log=None,
-                    transition_observer=None):
+                    transition_observer=None, action_observer=None, correction_diagnostics=None):
     """Evaluate one complete multi-year sequence without collecting training samples.
 
     Evaluation years are used only after training. A training-only diagnostic
@@ -207,12 +207,16 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
         obs = env.actor_observations()
         actions = [float(actor.act(obs[i:i+1], deterministic=deterministic).item())
                    for i, actor in enumerate(actors)]
+        if action_observer is not None:
+            action_observer(actions)
         try:
             env.step(np.asarray(actions))
         except InfeasibleCascade as exc:
             _attach_evaluation_progress(exc, env, reward_metrics, energy)
             raise
         row = env.last_transition
+        if correction_diagnostics is not None:
+            correction_diagnostics.observe(env, env.index-1, obs, row, seed, episode)
         if transition_observer is not None:
             transition_observer(row)
         if step_log is not None:
@@ -239,7 +243,7 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
         episode_horizon_days=env.stop-env.start,
         start_date=env.data.dates[env.start].isoformat(),
         end_date=env.data.dates[env.stop-1].isoformat(),
-        source_sequence='ordered source years; storage carries across every boundary; leap days retained',
+        source_sequence='ordered 365-step source years; storage carries across every boundary; February 29 omitted',
         energy_MWh=energy, energy_TWh=energy/1e6, spill_volume_m3=spill,
         max_balance_residual_m3=residual, head_model=env.physics.head_model,
         head_data_status=env.physics.head_data_status,

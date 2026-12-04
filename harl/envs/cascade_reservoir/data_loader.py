@@ -191,6 +191,36 @@ def _load_thresholds(path, id_column, value_column):
     return values
 
 
+def is_dispatch_day(day):
+    return (day.month, day.day) != (2, 29)
+
+
+def next_dispatch_day(day):
+    following = day + timedelta(days=1)
+    return following if is_dispatch_day(following) else following + timedelta(days=1)
+
+
+def load_release_bounds(path, dates):
+    columns = [r+'_'+k+'_m3s' for r in IDS for k in ('Qmin', 'Qmax')]
+    by_date = {}
+    with path.open(encoding='utf-8-sig', newline='') as stream:
+        reader = csv.DictReader(stream)
+        if sorted(reader.fieldnames or []) != sorted(['date', *columns]):
+            raise ValueError('Invalid daily release mapping columns')
+        for row in reader:
+            day = datetime.strptime(row['date'].strip(), '%Y-%m-%d').date()
+            if not is_dispatch_day(day):
+                continue
+            bounds = np.asarray([float(row[c]) for c in columns]).reshape(5, 2)
+            if (day in by_date or not np.isfinite(bounds).all() or
+                    (bounds[:, 1] <= bounds[:, 0]).any() or (bounds[:, 0] < 0).any()):
+                raise ValueError(f'Invalid or duplicate release mapping bounds on {day}')
+            by_date[day] = bounds
+    if set(by_date) != set(dates):
+        raise ValueError('Release mapping dates must match the forcing calendar')
+    return np.stack([by_date[day] for day in dates])
+
+
 def load_inflow_forecast(path, dates):
     """Read the supplied forecast issued for each action date, in IDS order.
 
@@ -213,6 +243,8 @@ def load_inflow_forecast(path, dates):
                 raise ValueError('Missing inflow forecast value at row '+str(reader.line_num))
             try:
                 day = datetime.strptime(row['date'].strip(), '%Y-%m-%d').date()
+                if not is_dispatch_day(day):
+                    continue
                 forecast = np.asarray([float(row[column]) for column in FORECAST_COLUMNS])
             except (ValueError, TypeError, OverflowError) as exc:
                 raise ValueError('Invalid inflow forecast at row '+str(reader.line_num)) from exc
@@ -249,14 +281,16 @@ class CascadeData:
                 "reservoir_stage_storage.csv", "reservoir_parameters.csv", GUARANTEED_OUTPUT_FILE, NAVIGATION_FLOW_FILE]
         self.hashes = {r: hashlib.sha256((self.root / r).read_bytes()).hexdigest() for r in rels}
         flows = read_csv(self.root / rels[0])
-        self.dates = tuple(datetime.strptime(r["date"].strip(), "%Y-%m-%d").date() for r in flows)
-        if any(b - a != timedelta(days=1) for a, b in zip(self.dates, self.dates[1:])):
-            raise ValueError("Inflow dates must be unique, increasing and consecutive")
+        dated = [(datetime.strptime(r["date"].strip(), "%Y-%m-%d").date(), r) for r in flows]
+        self.dates = tuple(day for day, _ in dated if is_dispatch_day(day))
+        flows = [row for day, row in dated if is_dispatch_day(day)]
+        if any(b != next_dispatch_day(a) for a, b in zip(self.dates, self.dates[1:])):
+            raise ValueError("Inflow dates must be consecutive on the 365-day dispatch calendar")
         self.external = np.array([[float(r[c]) for c in FLOW_COLUMNS] for r in flows], dtype=np.float64)
         if not np.isfinite(self.external).all() or (self.external < 0).any():
             raise ValueError("Inflow must be finite and nonnegative")
         expected = (datetime(1965, 1, 1).date(), datetime(2024, 12, 31).date())
-        if (self.dates[0], self.dates[-1]) != expected or len(self.dates) != (expected[1] - expected[0]).days + 1:
+        if len(self.dates) != 60*365 or (self.dates[0], self.dates[-1]) != expected:
             raise ValueError("Require complete daily inflows for 1965 through 2024")
         self.start_year, self.end_year = 1965, 2024
         self.years = np.array([d.year for d in self.dates])
@@ -265,6 +299,9 @@ class CascadeData:
         train_flow = self.external[self.train_mask]
         self.flow_mean = train_flow.mean(axis=0)
         self.flow_std = np.maximum(train_flow.std(axis=0), 1.0)
+        bounds_file = self.root/'five_everyday_limit.csv'
+        self.release_bounds = load_release_bounds(bounds_file, self.dates)
+        self.hashes[bounds_file.name] = hashlib.sha256(bounds_file.read_bytes()).hexdigest()
         self.inflow_forecast = load_inflow_forecast(self.root / INFLOW_FORECAST_FILE, self.dates)
         self.hashes[INFLOW_FORECAST_FILE] = hashlib.sha256(
             (self.root / INFLOW_FORECAST_FILE).read_bytes()).hexdigest()
@@ -536,6 +573,8 @@ class DailyLevelLimitsData:
                 if None in row or any(row.get(key) is None or not row[key].strip() for key in fields):
                     raise ValueError("Missing daily level-limit value at row " + str(reader.line_num))
                 stamp, name = row["action_date"].strip(), row["reservoir_id"].strip()
+                if not is_dispatch_day(datetime.strptime(stamp, "%Y-%m-%d").date()):
+                    continue
                 if stamp not in day_index or name not in reservoir_index:
                     raise ValueError("Unknown daily level-limit date/reservoir: " + stamp + " " + name)
                 t, j = day_index[stamp], reservoir_index[name]

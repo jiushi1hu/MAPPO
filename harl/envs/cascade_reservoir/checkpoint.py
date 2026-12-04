@@ -33,13 +33,15 @@ from harl.models.value_function_models.v_net import VNet
 
 ROOT = Path(__file__).resolve().parents[3]
 CHECKPOINT_FORMAT = 'cascade_reservoir_inference'
-CHECKPOINT_VERSION = 4
+CHECKPOINT_VERSION = 6
 REPLAY_TRACE_FIELDS = (
     'phase', 'seed', 'policy_update', 'episode_step', 'date', 'reservoir',
     'policy_action_index', 'command_action_index', 'effective_action_index',
     'command_delta_bins', 'release_delta_m3s', 'storage_change_m3',
     'cumulative_ecological_deficit_m3',
     'action_overridden', 'controllable', 'normalized_action', 'mapping_fraction',
+    'mapping_min_m3s', 'mapping_max_m3s', 'target_release_m3s', 'realized_action',
+    'correction_magnitude', 'correction_penalty', 'action_violation',
     'policy_action_probability', 'command_probability', 'command_log_probability', 'entropy',
     'probability_source', 'action_selection', *ECOLOGICAL_ACTION_DIAGNOSTIC_FIELDS,
     'storage_start_m3', 'storage_end_m3', 'level_start_m', 'level_end_m',
@@ -288,6 +290,10 @@ def load_checkpoint(path, data_root=None):
     payload = torch.load(Path(path), **kwargs)
     if not isinstance(payload, dict) or payload.get('format') != CHECKPOINT_FORMAT:
         raise ValueError('Unsupported cascade inference checkpoint format/version')
+    if payload.get('version') == 5:
+        raise ValueError('Version 5 includes February 29; replay with its original calendar revision')
+    if payload.get('version') == 4:
+        raise ValueError('Version 4 used physical-interval action mapping; replay with its original source')
     if payload.get('version') == 3:
         raise ValueError('Version 3 uses observations without guaranteed output; replay with its original revision')
     if payload.get('version') == 2:
@@ -544,6 +550,13 @@ class FrozenCascadePolicy:
                     action_overridden=int((step, name) in overrides), controllable=int(transition['controls'][i]),
                     normalized_action=float(transition['normalized_actions'][i]),
                     mapping_fraction=float(transition['normalized_actions'][i]),
+                    mapping_min_m3s=float(transition['mapping_min'][i]),
+                    mapping_max_m3s=float(transition['mapping_max'][i]),
+                    target_release_m3s=float(transition['target_release'][i]),
+                    realized_action=float(transition['realized_action'][i]),
+                    correction_magnitude=float(transition['correction_magnitude'][i]),
+                    correction_penalty=float(transition['correction_penalty'][i]),
+                    action_violation=int(transition['action_violation'][i]),
                     policy_action_probability=float(distribution.probs[0, policy_actions[i]]),
                     command_probability=float(distribution.probs[0, commands[i]]),
                     command_log_probability=float(distribution.log_probs(torch.tensor([[commands[i]]])).item()),
@@ -573,6 +586,7 @@ class FrozenCascadePolicy:
                 row.update(ecological_action_diagnostics(distribution.probs[0].detach().cpu().numpy(),
                     transition['low'][i], transition['high'][i],
                     None if requirements is None else requirements.ecological_flow_m3s[i],
+                        mapping_min=transition['mapping_min'][i], mapping_max=transition['mapping_max'][i],
                     forced_release=transition['release'][i] if not transition['controls'][i] else None))
                 for field, source in (
                     ('storage_start_m3', 'storage_start'), ('storage_end_m3', 'storage_end'),

@@ -7,12 +7,15 @@ from harl.envs.cascade_reservoir.storage_accounting import storage_change_summar
 from harl.envs.cascade_reservoir.reward import PENALTY_TERMS, REWARD_AGGREGATION, REWARD_DEFINITION, service_requirement_metadata
 
 
+ACTION_FIELDS = ('target_release_m3s', 'actual_release_m3s', 'realized_action',
+                 'correction_magnitude', 'correction_penalty')
 STEP_METRIC_FIELDS = (
     'phase', 'seed', 'episode', 'episode_step', 'date', 'training_steps',
     'reward', 'generation_reward', 'ecological_flow_penalty', 'generation_MWh',
     'ecological_flow_shortfall_m3s', 'ecological_flow_deficit_m3',
     'guaranteed_output_penalty', 'guaranteed_output_shortfall_mw', 'guaranteed_output_deficit_mwh',
     'navigation_flow_penalty', 'navigation_flow_shortfall_m3s', 'navigation_flow_deficit_m3',
+    'action_violation_rate', *(f'{reservoir}_{key}' for reservoir in IDS for key in ACTION_FIELDS),
 )
 _STEP_VALUE_FIELDS = STEP_METRIC_FIELDS[6:]
 _OPTIONAL_STEP_FIELDS = ('navigation_flow_shortfall_m3s', 'navigation_flow_deficit_m3', 'ecological_flow_shortfall_m3s', 'ecological_flow_deficit_m3', 'guaranteed_output_shortfall_mw', 'guaranteed_output_deficit_mwh')
@@ -67,6 +70,11 @@ def step_record(transition, *, seed, episode, episode_step, phase, training_step
         navigation_flow_penalty=_step_number(costs.get('navigation_flow', 0.), 'navigation_flow_penalty'),
         guaranteed_output_penalty=_step_number(costs.get('guaranteed_output', 0.), 'guaranteed_output_penalty'),
         generation_MWh=_step_sum(transition['energy'], 'generation_MWh'))
+    record['action_violation_rate'] = float(np.mean(transition['action_violation']))
+    for i, reservoir in enumerate(IDS):
+        for key, source in zip(ACTION_FIELDS, ('target_release', 'release', 'realized_action',
+                                               'correction_magnitude', 'correction_penalty')):
+            record[f'{reservoir}_{key}'] = float(transition[source][i])
     measurements = (
         ('navigation_flow_shortfall_m3s', 'service_shortfalls', 'navigation_flow'),
         ('navigation_flow_deficit_m3', 'service_shortfall_integrals', 'navigation_flow'),
@@ -150,6 +158,7 @@ def episode_record(env, rewards, energy_by_reservoir, seed, episode, gamma,
     constraints = episode_constraint_status(completed=completed, physical_feasible=not failed,
         service_shortfalls=rewards.shortfall_summary())
     record = dict(record_type='training_episode', seed=int(seed), episode=int(episode),
+        action_violation_rate=totals['action_violation_rate'],
         window_start_year=int(env.data.dates[env.start].year), **constraints,
         source_years=list(dict.fromkeys(day.year for day in env.data.dates[env.start:env.stop])),
         episode_horizon_days=int(env.stop-env.start),

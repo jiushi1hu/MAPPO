@@ -109,7 +109,7 @@ class ReservoirPhysics:
                 raise InfeasibleCascade("Empty downstream-compatible release interval")
         return lo, hi
 
-    def transition(self, storage, external, actions, storage_lower=None, storage_upper=None):
+    def transition(self, storage, external, actions, storage_lower=None, storage_upper=None, *, release_bounds):
         """Apply one action using only information available at decision time.
 
         Bounds constrain end-of-day storage. Every decision uses the same
@@ -127,7 +127,7 @@ class ReservoirPhysics:
             raise InfeasibleCascade("Starting storage violates operating bounds")
         dispatched = dispatch_release(storage[None], external[None], actions[None],
             storage_min[None], storage_max[None], d.release_cap, self.dt,
-            feasibility_mode=self.feasibility_mode)
+            mapping_min=release_bounds[:, 0], mapping_max=release_bounds[:, 1], feasibility_mode=self.feasibility_mode)
         def unbatch(value):
             if isinstance(value, dict):
                 return {key:unbatch(item) for key, item in value.items()}

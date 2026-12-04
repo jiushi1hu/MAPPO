@@ -6,8 +6,8 @@ PENALTY_TERMS = ('ecological_flow', 'guaranteed_output', 'navigation_flow')
 LOCAL_PENALTY_TERMS = ('ecological_flow', 'guaranteed_output')
 REWARD_DEFINITION = 'generation_minus_mean_service_shortfalls_v4'
 LOCAL_GLOBAL_ALPHA = 0.5
-ACTOR_REWARD_DEFINITION = 'half_local_power_ecology_output_plus_half_global_power_navigation_v6'
-SYSTEM_REWARD_DEFINITION = 'half_sum_local_power_ecology_output_plus_half_global_power_navigation_v6'
+ACTOR_REWARD_DEFINITION = 'half_local_power_ecology_output_correction_plus_half_global_power_navigation_v7'
+SYSTEM_REWARD_DEFINITION = 'half_sum_local_power_ecology_output_correction_plus_half_global_power_navigation_v7'
 SHORTFALL_UNITS = dict(ecological_flow='m3/s', guaranteed_output='MW', navigation_flow='m3/s')
 INTEGRAL_FIELDS = dict(ecological_flow='deficit_volume_m3', guaranteed_output='deficit_energy_mwh', navigation_flow='deficit_volume_m3')
 REWARD_AGGREGATION = 'sum(gamma**t * daily_reward), t=0 at episode start'
@@ -38,6 +38,8 @@ def reward_metadata(data):
                 actor_reward_definition=ACTOR_REWARD_DEFINITION,
                 system_reward_definition=SYSTEM_REWARD_DEFINITION,
                 local_global_alpha=LOCAL_GLOBAL_ALPHA,
+                action_mapping='daily_csv_target_clipped_to_physical_interval',
+                correction_definition='-max(0, abs(command - realized_action) - 0.03)',
                 service_requirements=service_requirement_metadata(data))
 
 
@@ -157,7 +159,7 @@ class OperationReward:
             raise ValueError('Local generation rewards require finite nonnegative power')
         local_generation = power/self.power_cap
         local_components = {term: local_costs[term] for term in LOCAL_PENALTY_TERMS}
-        local_penalties = sum(local_components.values())
+        local_penalties = sum(local_components.values()) - transition['correction_penalty']
         local = local_generation-local_penalties
         global_generation = float(power.sum()/self.power_cap.sum())
         navigation_penalties = local_costs['navigation_flow']
@@ -184,6 +186,8 @@ class EpisodeRewardMetrics:
         self.gamma = validate_discount_factor(gamma)
         self.discount = 1.
         self.steps = 0
+        self.action_violations = np.zeros(len(IDS), dtype=int)
+        self.discounted_correction = np.zeros(len(IDS))
         self.reward = self.generation_reward = self.penalty = 0.
         self.global_reward = self.system_reward = 0.
         self.local_generation_rewards = np.zeros(len(IDS))
@@ -206,6 +210,8 @@ class EpisodeRewardMetrics:
 
     def update(self, transition):
         generation = float(transition.get('generation_reward',transition['reward']))
+        self.action_violations += transition['action_violation']
+        self.discounted_correction += self.discount * transition['correction_penalty']
         self.reward += self.discount * float(transition['reward'])
         self.generation_reward += self.discount * generation
         self.undiscounted_generation_reward += generation
@@ -252,6 +258,7 @@ class EpisodeRewardMetrics:
                       episode_global_navigation_penalty=float(self.global_navigation_penalties.sum()), episode_global_reward=self.global_reward,
                       episode_system_reward=self.system_reward)
         result.update({'episode_penalty_'+k:v for k,v in self.components.items()})
+        result['action_violation_rate'] = float(self.action_violations.sum()) / (len(IDS)*self.steps) if self.steps else 0.
         if detailed:
             result.update(penalty_by_reservoir=self.by_reservoir.tolist(),
                           service_shortfalls=self.shortfall_summary(), **self.learning_summary())
@@ -259,7 +266,10 @@ class EpisodeRewardMetrics:
 
     def learning_summary(self):
         """Discounted learning components; the system term includes global once."""
-        return dict(local_global_alpha=LOCAL_GLOBAL_ALPHA,
+        return dict(action_violation_days_by_reservoir=self.action_violations.tolist(),
+            action_violation_rates_by_reservoir=(self.action_violations/max(1,self.steps)).tolist(),
+            discounted_correction_penalty_by_reservoir=self.discounted_correction.tolist(),
+            local_global_alpha=LOCAL_GLOBAL_ALPHA,
             actor_reward_definition=ACTOR_REWARD_DEFINITION,
             system_reward_definition=SYSTEM_REWARD_DEFINITION,
             episode_global_reward=self.global_reward, episode_system_reward=self.system_reward,

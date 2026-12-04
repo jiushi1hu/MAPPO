@@ -1,5 +1,4 @@
 """Local observations and physically feasible reservoir episode transitions."""
-import calendar
 import numpy as np
 from gym.spaces import Box, Discrete
 from harl.envs.cascade_reservoir.data_loader import IDS, validate_service_scale
@@ -132,8 +131,8 @@ def actor_observations_from_components(data, level_limits, storage, previous_rel
     if next_lower.shape != storage.shape or next_upper.shape != storage.shape:
         raise ValueError('Next-day level bounds must match observation rows')
 
-    phases = np.asarray([2.*np.pi*(data.dates[i].timetuple().tm_yday-1)/
-                         (366 if calendar.isleap(data.dates[i].year) else 365)
+    # A common non-leap reference year gives each retained month/day the same phase.
+    phases = np.asarray([2.*np.pi*(data.dates[i].replace(year=2001).timetuple().tm_yday-1)/365
                          for i in index], dtype=np.float64)
     flood = np.asarray([1. if 6 <= data.dates[i].month <= 9 else 0. for i in index], dtype=np.float64)
     system_storage = storage.sum(axis=1)/data.vmax.sum()
@@ -417,7 +416,7 @@ class CascadeReservoirEnv:
                 lower, upper, ramp_info = self.level_ramp_limits.effective_storage_bounds(
                     self.data, self.storage, self.data.dates[self.index], lower, upper,
                     next_level_lower, next_level_upper)
-            bounds = dict(storage_lower=lower, storage_upper=upper)
+            bounds = dict(storage_lower=lower, storage_upper=upper, release_bounds=self.data.release_bounds[self.index])
             result = self.physics.transition(self.storage,self.data.external[self.index],normalized,**bounds)
         except RuntimeError as exc:
             raise self._transition_failure(exc, self.data.dates[self.index],
@@ -430,7 +429,7 @@ class CascadeReservoirEnv:
         result['daily_level_limits'] = self.use_daily_level_limits
         result.update(ramp_info if ramp_info else dict(level_ramp_enabled=False))
         result['normalized_actions'] = result['actions'].copy()
-        result['actions'] = np.where(result['controls'] > 0,actions.reshape(5),0).astype(np.int64)
+        result['actions'] = result['sampled_actions'].copy()
         result['levels_start'] = self.physics._forebay_levels(result['storage_start'])
         result['levels_end'] = self.data.levels(result['storage_end'])
         if ramp_info:

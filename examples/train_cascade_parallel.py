@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from examples.plot_action_distribution import figure_paths as action_figure_paths, write_distributions
+from harl.envs.cascade_reservoir.action_diagnostics import CorrectionDiagnostics
 from harl.common.artifact_manifest import sha256_file, verify_artifact_manifest
 from harl.common.advantages import learning_objective as configured_learning_objective
 from harl.envs.cascade_reservoir.episodes import episode_environment, positive_integer, training_windows
@@ -245,13 +247,25 @@ def run_parallel_experiment(data, physical, config, args):
     daily_change_directory=(None if not daily_change_paths_by_seed else
         next(iter(daily_change_paths_by_seed.values()))['csv'].parent)
     results_directory = daily_change_output_directory(args.plot_output, args.episode_log)
+    action_stem = args.plot_output or args.episode_log
+    action_csv = (action_stem.with_name(action_stem.stem+'_action_distribution.csv')
+                  if action_stem is not None else None)
+    action_figures = (action_figure_paths(action_stem, config['experiment']['seeds'])
+                      if figure_paths else [])
+    action_outputs = ([action_csv] if action_csv is not None else []) + action_figures
+    if action_stem is not None:
+        diag_daily, diag_summary = [action_stem.with_name(action_stem.stem+'_correction_'+kind+'.csv')
+                                    for kind in ('daily','rounds')]
+        diag_figures = [action_stem.with_name(action_stem.stem+'_correction_seed'+str(seed)+'.png')
+                        for seed in config['experiment']['seeds']] if figure_paths else []
+        action_outputs.extend([diag_daily, diag_summary, *diag_figures])
     ecological_paths = ([] if args.skip_final_evaluation or results_directory is None else
                         [results_directory/name for name in ('ecological_violations.csv', 'ecological_normal.csv')])
     periodic_window = select_periodic_window(data)
     output_paths=(([] if args.episode_log is None else [args.episode_log])+
                   list(daily_paths.values())+flatten_output_paths(daily_change_paths_by_seed)+
                   list(figure_paths.values())+list(trajectory_paths.values())+
-                  list(checkpoint_dirs.values())+ecological_paths)
+                  list(checkpoint_dirs.values())+ecological_paths+action_outputs)
     if len({path.resolve() for path in output_paths}) != len(output_paths):
         raise ValueError('Experiment output paths must be distinct')
     for path in output_paths:
@@ -298,7 +312,7 @@ def run_parallel_experiment(data, physical, config, args):
             config['train']['use_valuenorm']),
         learning_reward_architecture=dict(alpha=0.5,
             actor_reward=learning_objective['reward_formula'],
-            local_reward='own power / installed capacity - weighted relative ecological-flow and guaranteed-output deficits; '
+            local_reward='own power / installed capacity + signed action correction penalty - weighted relative ecological-flow and guaranteed-output deficits; '
                 'service costs are disabled when reward penalties are disabled',
             global_reward='total power / total installed capacity - sum(weighted relative navigation-flow deficits)',
             system_reward='0.5 * sum(local rewards) + 0.5 * global reward',
@@ -312,7 +326,7 @@ def run_parallel_experiment(data, physical, config, args):
                 mixed_evaluator_returns='five discounted reservoir mixed returns'),
             advantage_normalization=learning_objective['normalization'],
             actor_temporal_weighting='uniform_rollout_rows',
-            actor_objective_reduction='mean over all rollout rows; policy active masks zero forced rows',
+            actor_objective_reduction='mean over all command rows including fixed physical releases',
             actor_discount_scope='gamma remains in GAE, Monte Carlo returns and reward accounting; '
                 'no additional gamma**t multiplier on policy or entropy objectives',
             legacy_metrics='existing reward and compact CSV metrics retain legacy team-reward definitions; '
@@ -355,7 +369,7 @@ def run_parallel_experiment(data, physical, config, args):
             directories={str(seed):str(path.resolve()) for seed,path in checkpoint_dirs.items()},
             schedule='final completed update and every N updates if interval is positive',
             purpose='deterministic evaluation replay; training resume is not implemented'),
-        calendar='fixed consecutive daily steps with leap days retained; storage carries across source-year boundaries',
+        calendar='365 dispatch steps per source year; February 29 omitted; storage carries across source-year boundaries',
         release_bounds_scope='current_transition',
         end_storage_policy='unconstrained_within_daily_operating_bounds',
         daily_bound_alignment='action_date=t constrains the state after action t; no additional date shift',
@@ -368,8 +382,8 @@ def run_parallel_experiment(data, physical, config, args):
                            ((seed, files['ramp_conflicts_csv'])
                             for seed,files in daily_change_paths_by_seed.items())}),
         step_logging=dict(enabled=args.episode_log is not None,
-            format='compact_csv_v1',
-            record_scope='one row per environment day; scalar team metrics over all five reservoirs',
+            format='compact_csv_v2',
+            record_scope='one row per environment day; team metrics and per-reservoir action correction',
             files={str(seed):str(path.resolve()) for seed,path in daily_paths.items()},
             columns=list(STEP_METRIC_FIELDS),
             episode_step_index='one-based; restarts for each episode',
@@ -420,6 +434,12 @@ def run_parallel_experiment(data, physical, config, args):
               'future trajectory feasibility is not certified. No workers or training started.',flush=True)
         return
     with ExitStack() as outputs:
+        correction_diagnostics = None
+        if action_stem is not None:
+            action_stem.parent.mkdir(parents=True, exist_ok=True)
+            correction_diagnostics = CorrectionDiagnostics(
+                outputs.enter_context(diag_daily.open('x', encoding='utf-8', newline='')),
+                outputs.enter_context(diag_summary.open('x', encoding='utf-8', newline='')))
         stream=None
         daily_writers={}
         trajectory_writers={}
@@ -442,10 +462,14 @@ def run_parallel_experiment(data, physical, config, args):
                                           training_sampler=training_samplers[seed],
                                           trajectory_log=trajectory_writers.get(seed),
                                           checkpoint_dir=checkpoint_dirs.get(seed),
-                                          ramp_conflict_log=conflict_writers.get(seed))
+                                          ramp_conflict_log=conflict_writers.get(seed),
+                                          correction_diagnostics=correction_diagnostics)
             runner.run_id=metadata['run_id']
             runner.run(episodes,interval)
             runners.append(runner)
+        if action_csv is not None:
+            write_distributions(action_csv, (runner.periodic_evaluation_history for runner in runners))
+            print('Saved evaluation action distributions '+str(action_csv.resolve()), flush=True)
         # Normalize any legacy learning rows that were produced before the run
         # identity was attached; training and optimization are already complete.
         for runner in runners:
@@ -478,7 +502,7 @@ def run_parallel_experiment(data, physical, config, args):
             except InfeasibleCascade as exc:
                 if artifact_manifest_path is not None:
                     write_artifact_manifest(artifact_manifest_path, metadata['provenance'],
-                        [path for path in [args.episode_log] if path is not None and path.exists()])
+                        [path for path in [args.episode_log, *action_outputs] if path is not None and path.exists()])
                 raise
         if ecological_paths:
             violation_path, normal_path = ecological_paths
@@ -534,6 +558,10 @@ def run_parallel_experiment(data, physical, config, args):
                 {name: series[name] for name in ('seed', 'dates', 'levels_end', 'release', *LEVEL_BOUND_FIELDS)}
                 for series in daily_series if series is not None]
         if figure_paths:
+            subprocess.run([args.plot_python, '-B', str(ROOT/'examples/plot_action_diagnostics.py'),
+                            '--summary', str(diag_summary), '--output-stem', str(action_stem)], check=True)
+            subprocess.run([args.plot_python, '-B', str(ROOT/'examples/plot_action_distribution.py'),
+                            '--csv', str(action_csv), '--output-stem', str(action_stem)], check=True)
             render_figures(payload,
                 args.plot_output if args.plot_output is not None else args.episode_log,
                 figure_paths, args.plot_python)
@@ -541,7 +569,7 @@ def run_parallel_experiment(data, physical, config, args):
             generated=([args.episode_log] if args.episode_log is not None else []) + \
                 list(daily_paths.values())+flatten_output_paths(daily_change_paths_by_seed) + \
                 list(figure_paths.values())+list(trajectory_paths.values())+list(checkpoint_dirs.values()) + \
-                ecological_paths
+                ecological_paths+action_outputs
             write_artifact_manifest(artifact_manifest_path,metadata['provenance'],generated)
             if args.episode_log is not None:
                 verify_artifact_manifest(artifact_manifest_path)

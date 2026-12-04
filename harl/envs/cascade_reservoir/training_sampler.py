@@ -3,9 +3,8 @@
 Coverage balancing changes which complete training trajectories are collected;
 it never changes their dates, forcing, reward, or optimization weights.
 """
-from datetime import timedelta
-
 import numpy as np
+from harl.envs.cascade_reservoir.data_loader import next_dispatch_day
 
 from harl.envs.cascade_reservoir.episodes import positive_integer, training_windows
 
@@ -78,7 +77,7 @@ class TrainingWindowSampler:
             start, _ = data.indices(year, year)
             dates = data.dates[start:start+self.episode_days]
             if (len(dates) != self.episode_days or
-                    any(b-a != timedelta(days=1) for a,b in zip(dates, dates[1:]))):
+                    any(b != next_dispatch_day(a) for a,b in zip(dates, dates[1:]))):
                 raise ValueError('Training windows must retain consecutive historical daily dates')
             for day in dates:
                 if day.year not in self._year_index:

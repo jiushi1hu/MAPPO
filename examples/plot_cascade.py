@@ -376,7 +376,8 @@ def _make_ecological_violation_rate(run):
     grid = _recorded_evaluation_grid(run, grids)
     services = (('ecological_flow', 'Ecological flow', COLOR),
                 ('guaranteed_output', 'Guaranteed output', '#b45309'),
-                ('navigation_flow', 'Navigation flow', '#047857'))
+                ('navigation_flow', 'Navigation flow', '#047857'),
+                ('action', 'Action correction', '#7e22ce'))
     rates = {term: np.full((len(histories), len(grid)), np.nan) for term, _, _ in services}
     for index, rows in enumerate(histories):
         for column, row in zip(np.searchsorted(grid, grids[index]), rows):
@@ -407,7 +408,7 @@ def _make_ecological_violation_rate(run):
         ax.text(.5, .5, 'No recorded evaluator rates', transform=ax.transAxes,
                 ha='center', va='center')
     ax.set(xlabel='Evaluation round', ylabel='Violation rate (%)',
-           title='Service violation rates')
+           title='Service and action-correction violation rates')
     ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     ax.grid(alpha=.2)
     return figure
@@ -500,6 +501,10 @@ def _make_figure6(run):
 
     axes = axes.ravel()
 
+    if any('action_violation_rate' in row for rows in histories for row in rows):
+        metrics.append(('action_violation_rate', 'Action-correction violation rate',
+                        'Violation rate (%)', 100.0))
+
     for index, (field, title, ylabel, scale) in enumerate(metrics):
 
         aligned = np.full(
@@ -514,6 +519,8 @@ def _make_figure6(run):
                     continue
 
                 if field not in row:
+                    if field == 'action_violation_rate':
+                        continue  # Historical evaluation rows predate action correction.
                     raise ValueError(
                         'Missing evaluation metric: ' + field
                     )
@@ -584,7 +591,8 @@ def _make_figure6(run):
                 file=sys.stderr
             )
 
-    axes[5].set_visible(False)
+    for unused in axes[len(metrics):]:
+        unused.set_visible(False)
 
     return figure
 

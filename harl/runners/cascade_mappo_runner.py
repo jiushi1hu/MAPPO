@@ -64,7 +64,8 @@ class CascadeMAPPORunner(OnPolicyMARunner):
 
     def __init__(self, data, physical_config, algo_args, seed, episode_log=None, step_log=None,
                  periodic_window=None, training_sampler=None,
-                 trajectory_log=None, checkpoint_dir=None, ramp_conflict_log=None):
+                 trajectory_log=None, checkpoint_dir=None, ramp_conflict_log=None, correction_diagnostics=None):
+        self.correction_diagnostics = correction_diagnostics
         seed = validate_seed(seed)
         self.data, self.physical_config = data, physical_config
         self.algo_args = args = copy.deepcopy(algo_args)
@@ -314,10 +315,10 @@ class CascadeMAPPORunner(OnPolicyMARunner):
                 effective_actions = np.stack([r['actions'] for r in transitions])
                 next_masks = (~done).astype(np.float32)[:, None]
                 for i, b in enumerate(self.actor_buffer):
-                    lp = np.where(controls[:, i:i+1] > 0, log_probs[i], 0.)
-                    b.insert(obs[:, i], effective_actions[:, i:i+1], lp, next_masks,
+                    # Even a fixed physical release has a command-dependent correction cost.
+                    b.insert(obs[:, i], effective_actions[:, i:i+1], log_probs[i], next_masks,
                              np.ones((self.n_envs, 1), dtype=np.float32))
-                    b.active_masks[t] = controls[:, i:i+1]
+                    b.active_masks[t] = 1.
                 if self.critic_output_dim == 1:
                     rewards = np.asarray([[row['system_reward']] for row in transitions], dtype=np.float32)
                 else:
@@ -446,6 +447,7 @@ class CascadeMAPPORunner(OnPolicyMARunner):
                     shared_actor_optimization={key:float(actor_info[0][key]) for key in optimization_keys
                                                if key in actor_info[0]},
                     actor_optimization_scope='five copies of the same pooled shared-actor update',
+                    action_violation_rate=self.last_reward_metrics['action_violation_rate'],
                     discounted_system_return_mean=self.last_reward_metrics['episode_system_reward'],
                     discounted_mean_mixed_return=float(np.mean([record['learning_rewards']['episode_mixed_rewards']
                         for record in self.episode_history[-self.n_envs:]])),
@@ -504,7 +506,8 @@ class CascadeMAPPORunner(OnPolicyMARunner):
             raise RuntimeError('This policy update has already been evaluated')
         record = evaluate_periodic_policy(self.actor, self.data, self.physical_config,
             seed=self.seed, evaluation_round=self.update_count, training_steps=self.training_steps,
-            window=self.periodic_window, gamma=self.algo_args['algo']['gamma'])
+            window=self.periodic_window, gamma=self.algo_args['algo']['gamma'],
+            correction_diagnostics=self.correction_diagnostics)
         for window in record.get('windows', []):
             if window.get('status') == 'failed':
                 self._log_ramp_conflicts(
@@ -518,7 +521,8 @@ class CascadeMAPPORunner(OnPolicyMARunner):
         rates = []
         for label, metric in (('ecological_violation', 'ecological_flow_violation_rate'),
                               ('guaranteed_output_violation', 'guaranteed_output_violation_rate'),
-                              ('navigation_flow_violation', 'navigation_flow_violation_rate')):
+                              ('navigation_flow_violation', 'navigation_flow_violation_rate'),
+                              ('action_correction_violation', 'action_violation_rate')):
             rate = record[metric]
             rates.append(label+'='+('unavailable' if rate is None else format(rate, '.2%')))
         print('seed={} phase=evaluation update={}/{} windows={}/{} {} {}'.format(

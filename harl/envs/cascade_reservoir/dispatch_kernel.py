@@ -79,7 +79,7 @@ def release_from_normalized_action(lower, upper, action):
 
 
 def dispatch_release(storage, external, actions, storage_lower, storage_upper,
-                     release_cap, dt, feasibility_mode=DEFAULT_FEASIBILITY_MODE):
+                     release_cap, dt, *, mapping_min, mapping_max, feasibility_mode=DEFAULT_FEASIBILITY_MODE):
     """Return release dispatch for independent rows, each with five reservoirs.
 
     Inputs are ``(N,5)`` arrays; release_cap may also be a five-vector.
@@ -119,7 +119,12 @@ def dispatch_release(storage, external, actions, storage_lower, storage_upper,
         lower, upper = np.zeros_like(storage), cap.copy()
     inflow, release, low, high = [np.empty(shape) for _ in range(4)]
     controls = np.ones(shape, dtype=np.float32)
-    executed = actions.copy()
+    mapping_min = _vectors(mapping_min, 'CSV minimum', shape)
+    mapping_max = _vectors(mapping_max, 'CSV maximum', shape)
+    span = mapping_max - mapping_min
+    if (span <= 0.).any():
+        raise ValueError('Daily action mapping requires a positive range')
+    target = release_from_normalized_action(mapping_min, mapping_max, actions)
     empty = np.zeros(shape, dtype=bool)
     for i in range(5):
         inflow[:, i] = external[:, i]+(release[:, i-1] if i else 0.)
@@ -136,12 +141,16 @@ def dispatch_release(storage, external, actions, storage_lower, storage_upper,
                     for row in np.flatnonzero(failed)])
         collapsed = high[:, i]-low[:, i] <= FLOW_TOLERANCE
         controls[collapsed, i] = 0.
-        executed[collapsed, i] = .5
-        midpoint = np.minimum(cap[:, i], np.maximum(0., .5*(low[:, i]+high[:, i])))
-        release[:, i] = np.where(collapsed, midpoint,
-                                 release_from_normalized_action(low[:, i], high[:, i], executed[:, i]))
+        midpoint = np.clip(.5*(low[:, i]+high[:, i]), 0., cap[:, i])
+        release[:, i] = np.where(low[:, i] > high[:, i], midpoint,
+                                 np.clip(target[:, i], low[:, i], high[:, i]))
+    realized = (release-mapping_min)/span
+    magnitude = np.abs(actions-realized)
     return dict(inflow=inflow, release=release, low=low, high=high,
-                controls=controls, actions=executed, empty_interval=empty,
+                mapping_min=mapping_min, mapping_max=mapping_max, target_release=target,
+                realized_action=realized, correction_magnitude=magnitude,
+                correction_penalty=-np.maximum(0., magnitude-.03), action_violation=magnitude>.03,
+                controls=controls, actions=actions.copy(), empty_interval=empty,
                 forced_interval=(controls == 0),
                 feasibility_mode=feasibility_mode,
                 physical_low_m3s=low.copy(), physical_high_m3s=high.copy())

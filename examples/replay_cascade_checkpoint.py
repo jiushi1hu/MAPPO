@@ -30,7 +30,9 @@ def verify_final(log_path, checkpoint, result):
     if len(matches) != 1 or checkpoint_runs != [matches[0]['run_id']]:
         raise ValueError('Expected this exact checkpoint and one matching final evaluation in the same run')
     row = matches[0]
-    for field in ('episode_system_reward', 'episode_mixed_rewards', 'energy_MWh', 'spill_volume_m3',
+    for field in ('action_violation_rate', 'action_violation_days_by_reservoir',
+                  'discounted_correction_penalty_by_reservoir',
+                  'episode_system_reward', 'episode_mixed_rewards', 'energy_MWh', 'spill_volume_m3',
                   'initial_storage_m3', 'final_storage_m3', 'storage_change_m3'):
         np.testing.assert_allclose(result[field], row[field], rtol=1e-10, atol=1e-8, err_msg=field)
     for term, integral in (('ecological_flow', 'deficit_volume_m3'), ('navigation_flow', 'deficit_volume_m3'),

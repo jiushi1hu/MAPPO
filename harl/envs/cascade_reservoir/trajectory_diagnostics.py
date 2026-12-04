@@ -12,13 +12,16 @@ from pathlib import Path
 import numpy as np
 
 from harl.common.advantages import advantage_mode, rollout_advantages
-from harl.envs.cascade_reservoir.data_loader import IDS
+from harl.envs.cascade_reservoir.data_loader import IDS, next_dispatch_day
 from harl.envs.cascade_reservoir.dispatch_kernel import release_from_normalized_action
 from harl.envs.cascade_reservoir.learning_signal import critic_reward_spec
 from harl.envs.cascade_reservoir.reward import LOCAL_PENALTY_TERMS, ecological_flow_shortfall
 
 
 _PHYSICAL_COLUMNS = {
+    'mapping_min_m3s': 'mapping_min', 'mapping_max_m3s': 'mapping_max',
+    'target_release_m3s': 'target_release', 'realized_action': 'realized_action',
+    'correction_magnitude': 'correction_magnitude', 'correction_penalty': 'correction_penalty',
     'storage_start_m3': 'storage_start', 'storage_end_m3': 'storage_end',
     'level_start_m': 'levels_start', 'level_end_m': 'levels_end',
     'storage_lower_m3': 'storage_lower_m3', 'storage_upper_m3': 'storage_upper_m3',
@@ -56,7 +59,7 @@ TRAJECTORY_DIAGNOSTIC_FIELDS = (
     'local_ecological_flow_penalty', 'local_guaranteed_output_penalty',
     *_SERVICE_COLUMNS, 'global_reward', 'system_reward', 'legacy_team_reward',
     'legacy_generation_reward', 'sampled_action_index', 'effective_action_index',
-    'action_bins', 'forced_action', 'sampled_action_probability',
+    'action_bins', 'forced_action', 'action_violation', 'sampled_action_probability',
     'sampled_action_log_probability', 'effective_action_probability',
     'effective_action_log_probability', 'entropy', *ECOLOGICAL_ACTION_DIAGNOSTIC_FIELDS,
     'learning_reward',
@@ -102,7 +105,7 @@ def _number(value, name):
     return number
 
 
-def ecological_action_diagnostics(probabilities, lower, upper, threshold, *, forced_release=None):
+def ecological_action_diagnostics(probabilities, lower, upper, threshold, *, mapping_min, mapping_max, forced_release=None):
     """Measure a policy against realized same-day bounds, without changing actions.
 
     Compliance uses the reward's tolerance and includes zero-probability commands
@@ -127,8 +130,9 @@ def ecological_action_diagnostics(probabilities, lower, upper, threshold, *, for
         lower, upper = _number(lower, 'release lower bound'), _number(upper, 'release upper bound')
         if lower > upper:
             raise ValueError('Diagnostic release bounds must be ordered')
-        releases = release_from_normalized_action(lower, upper,
+        targets = release_from_normalized_action(mapping_min, mapping_max,
             np.arange(probabilities.size, dtype=np.float64)/(probabilities.size-1))
+        releases = np.clip(targets, lower, upper)
     else:
         releases = np.full(probabilities.size, _number(forced_release, 'forced release'))
     compliant = ecological_flow_shortfall(threshold, releases) == 0.
@@ -178,9 +182,7 @@ class TrajectoryDiagnosticsWriter:
     """Exclusive CSV owner, retaining at most one batch of copied physical data.
 
     The sampled probability belongs to the frozen collection distribution.
-    Effective probabilities on forced rows are left blank, excluding synthetic
-    ``exp(0)=1`` buffer placeholders. Actual sampled-command likelihoods and
-    policy entropy remain available; their objective weight is zero.
+    Commands retain their likelihood and learning weight on collapsed physical intervals.
     Each actor row has uniform temporal weight and uses the value and
     advantage of its configured critic channel.
     """
@@ -252,7 +254,7 @@ class TrajectoryDiagnosticsWriter:
                 raise ValueError('Transition date is outside its source-year sequence')
             if self._transitions:
                 previous = date.fromisoformat(self._transitions[-1][lane]['date'])
-                if (day-previous).days != 1:
+                if day != next_dispatch_day(previous):
                     raise ValueError('Training captures require consecutive source dates')
             row = dict(date=day.isoformat(),
                        action_bins=_integer(transition['action_bins'], 'action_bins', 2),
@@ -371,8 +373,7 @@ class TrajectoryDiagnosticsWriter:
                         raise ValueError('Captured and frozen-distribution action grids disagree')
                     forced = not bool(transition['controls'][i])
                     if (actor['actions'][t,lane,0] != effective or
-                            actor['active'][t,lane,0] != transition['controls'][i] or
-                            (forced and (effective != 0 or actor['logs'][t,lane,0] != 0.))):
+                            actor['active'][t,lane,0] != 1 or effective != sampled):
                         raise ValueError('Captured commands/controls disagree with effective rollout placeholders')
                     row = dict(seed=batch['seed'], update=batch['update'], episode=batch['episode_ids'][lane],
                         collection_policy_update=collection_update,
@@ -389,10 +390,11 @@ class TrajectoryDiagnosticsWriter:
                     row.update(global_reward=transition['global_reward'], system_reward=transition['system_reward'],
                         legacy_team_reward=transition['reward'], legacy_generation_reward=transition['generation_reward'],
                         sampled_action_index=sampled, effective_action_index=effective, action_bins=bins,
+                        action_violation=int(transition['correction_magnitude'][i] > .03),
                         forced_action=int(forced), sampled_action_probability=float(actor['probabilities'][t,lane,sampled]),
                         sampled_action_log_probability=float(actor['logits'][t,lane,sampled]),
-                        effective_action_log_probability=None if forced else float(actor['logs'][t,lane,0]),
-                        effective_action_probability=None if forced else float(np.exp(actor['logs'][t,lane,0])),
+                        effective_action_log_probability=float(actor['logs'][t,lane,0]),
+                        effective_action_probability=float(np.exp(actor['logs'][t,lane,0])),
                         entropy=float(actor['entropy'][t,lane]), learning_reward=float(rewards[t,lane,signal]),
                         learning_reward_source=actor['learning_reward_source'], value_basis=actor['value_basis'],
                         critic_reward_layout=actor['critic_reward_layout'],
@@ -413,6 +415,7 @@ class TrajectoryDiagnosticsWriter:
                     row.update(ecological_action_diagnostics(actor['probabilities'][t,lane],
                         transition['low'][i], transition['high'][i],
                         None if thresholds is None else thresholds[i],
+                        mapping_min=transition['mapping_min'][i], mapping_max=transition['mapping_max'][i],
                         forced_release=transition['release'][i] if forced else None))
                     cells = []
                     for key in TRAJECTORY_DIAGNOSTIC_FIELDS:
@@ -431,7 +434,7 @@ class TrajectoryDiagnosticsWriter:
                         windows['october_may'][reservoir].update(row, transition['timestep_seconds'])
         self.stream.flush()
         self.rows_written += count
-        summary = dict(schema='cascade_trajectory_v6', file=str(self.path.resolve()), rows=count,
+        summary = dict(schema='cascade_trajectory_v7', file=str(self.path.resolve()), rows=count,
             collection_policy_update=collection_update, optimization_update=batch['update'],
             total_rows_written=self.rows_written, episode_horizon_days=len(self._transitions),
             parallel_environments=len(batch['episode_ids']), gamma=gamma,
@@ -440,7 +443,7 @@ class TrajectoryDiagnosticsWriter:
             actor_value_channels=list(spec['actor_channels']),
             legacy_team_value_available=spec['legacy_value_available'],
             actor_temporal_weighting='uniform_rollout_rows',
-            actor_objective_reduction='mean over all rollout rows; policy active masks zero forced rows',
+            actor_objective_reduction='mean over all command rows including fixed physical releases',
             episode_time_weight='always 1.0; column retained for CSV compatibility',
             advantage_normalization=advantage_mode(runner.algo_args['algo']),
             normalized_advantage_column='Actor input after configured preprocessing; raw in none mode',
@@ -448,8 +451,7 @@ class TrajectoryDiagnosticsWriter:
             value_source='before_update snapshot in reward units before optimization and ValueNorm changes',
             own_column_interpretation=('own mixed reward and shared system value' if runner.shared_v_per_a else
                                        'shared system reward and value repeated for each reservoir' if rewards.shape[-1] == 1 else 'own mixed reward and value'),
-            probability_source='collection_before_update; forced effective probability/log-probability are blank; '
-                               'sampled probabilities and entropy are real policy measurements',
+            probability_source='original categorical command on every row, including fixed physical releases',
             ecological_action_scope='realized same-day bounds conditional on current upstream releases; '
                                     'reward tolerance; blank minimum if unattainable; blank ecological fields if unavailable',
             repeated_accounting_scalars=['global_reward', 'system_reward', 'legacy_team_reward', 'legacy_generation_reward'],

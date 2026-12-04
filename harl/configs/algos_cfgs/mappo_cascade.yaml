@@ -3,7 +3,7 @@ device:
   torch_threads: 1
 train:
   n_rollout_threads: 6  # One complete episode per independent worker and update.
-  episode_length: 1825  # Five-year daily horizon; leap days are retained.
+  episode_length: 1825  # Five 365-step source years; February 29 is omitted.
   use_valuenorm: true
   use_linear_lr_decay: false
   use_proper_time_limits: true

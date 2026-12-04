@@ -38,7 +38,8 @@ class EcologicalViolationRecorder:
         # A collapsed interval executes its midpoint for every command.
         lower = np.where(forced, release, transition['low'])
         upper = np.where(forced, release, transition['high'])
-        unavoidable = ecological_flow_shortfall(self.thresholds, upper) > 0.
+        reachable_max = np.clip(transition['mapping_max'], lower, upper)
+        unavoidable = ecological_flow_shortfall(self.thresholds, reachable_max) > 0.
         volumes = transition['service_shortfall_integrals']['ecological_flow']
         day = transition['date']
         source_year = int(day[:4])

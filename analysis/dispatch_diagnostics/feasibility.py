@@ -82,7 +82,8 @@ class _TransitionAnalysis:
             actions[i] = normalized
             self.witnesses[key] = self.physics.transition(
                 self.row['storage_start'], self.row['external'], actions,
-                self.lower, self.upper)
+                self.lower, self.upper, release_bounds=np.column_stack(
+                    (self.row['mapping_min'], self.row['mapping_max'])))
         witness = self.witnesses[key]
         if not np.isclose(witness['release'][i], expected_release, rtol=1e-10, atol=1e-7):
             raise DispatchDiagnosticError('Release candidate disagrees with full cascade physics')
@@ -135,7 +136,8 @@ class _TransitionAnalysis:
             raise ValueError('Invalid feasible release interval')
         forced = bool(np.asarray(self.row['controls'])[i] == 0.)
         releases = (np.full(self.bins, actual) if forced else
-                    release_from_normalized_action(low, high, self.grid))
+                    np.clip(release_from_normalized_action(self.row['mapping_min'][i],
+                            self.row['mapping_max'][i], self.grid), low, high))
         best = int(np.argmax(releases))
         witness = self.replay(i, float(self.grid[best]), float(releases[best]))
         maximum = float(witness['release'][i])
@@ -164,8 +166,10 @@ class _TransitionAnalysis:
             meeting_release_delta_m3s=float(witness['release'][i]-actual),
             meeting_end_storage_delta_m3=float(witness['storage_end'][i]-self.row['storage_end'][i]))
         record.update(self.witness_fields(i, 'minimum_meeting', witness))
-        continuous_release = actual if forced else min(high, max(low, threshold))
-        normalized = .5 if forced else float(np.clip((continuous_release-low)/(high-low), 0., 1.))
+        continuous_release = float(np.clip(threshold, releases[0], releases[-1]))
+        qmin, qmax = self.row['mapping_min'][i], self.row['mapping_max'][i]
+        normalized = 0. if continuous_release <= releases[0] else float(np.clip(
+            (continuous_release-qmin)/(qmax-qmin), 0., 1.))
         witness = self.replay(i, normalized, continuous_release)
         if threshold-float(witness['release'][i]) > tolerance+1e-7:
             raise DispatchDiagnosticError('Continuous meeting witness fails its requirement')

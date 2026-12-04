@@ -31,6 +31,9 @@ class NavigationFlowTest(unittest.TestCase):
             settings = reward_settings({'reward_penalties': {'enabled': True, 'navigation_flow_weight': weight}})
             row = dict(date='2000-01-01', release=np.array([1., 1., 1., 900., 6500.]),
                        power=np.ones(5), energy=np.full(5, 24.), reward=1.)
+            row.update(target_release=row['release'], realized_action=np.zeros(5),
+                       correction_magnitude=np.zeros(5), correction_penalty=np.zeros(5),
+                       action_violation=np.zeros(5, dtype=bool))
             with np.errstate(divide='raise', invalid='raise'):
                 OperationReward(data, settings).apply(row)
             return row
@@ -64,9 +67,10 @@ class NavigationFlowTest(unittest.TestCase):
             service_requirements=SimpleNamespace(ecological_flow_m3s=np.array([0., 4., 0., 0., 0.])),
             navigation_flow_m3s=np.array([0., 0., 0., 4., 8.]))
         row = dict(release=np.array([0., 1., 0., 2., 2.]), power=np.array([5., 20., 0., 20., 0.]),
-                   reward=45./150.)
+                   reward=45./150., correction_penalty=np.array([-.25, 0., 0., 0., 0.]),
+                   action_violation=np.array([True, False, False, False, False]))
         OperationReward(data, reward_settings({'reward_penalties': {'enabled': True}})).apply(row)
-        local = np.array([0., .25, 0., .5, 0.])
+        local = np.array([-.25, .25, 0., .5, 0.])
         global_reward = 45./150. - (.5 + .75)
         np.testing.assert_allclose(row['local_rewards'], local)
         self.assertAlmostEqual(row['global_reward'], global_reward)

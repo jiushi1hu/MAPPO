@@ -1,7 +1,7 @@
 """Fixed five-year episodes with explicit calendar views and split isolation."""
 import copy
-from datetime import timedelta
 import numpy as np
+from harl.envs.cascade_reservoir.data_loader import next_dispatch_day
 
 DEFAULT_EPISODE_DAYS = 1825
 DEFAULT_ACTION_BINS = 100
@@ -14,10 +14,10 @@ def positive_integer(value, name):
 
 
 def has_training_successor(data, last):
-    """Only the immediately following calendar day in the training split is eligible."""
+    """Only the next retained dispatch day in the training split is eligible."""
     following = last + 1
     return (following < len(data.dates) and
-            data.dates[following] == data.dates[last] + timedelta(days=1) and
+            data.dates[following] == next_dispatch_day(data.dates[last]) and
             data.dates[following].year in data.training_years)
 
 
@@ -44,7 +44,7 @@ class EpisodeData:
 
     Ordered years can be nonconsecutive for the representative evaluation
     sequence. Their source dates and operating rules are retained explicitly.
-    No hydrology is interpolated and no leap days are deleted.
+    The source calendar already excludes February 29.
     """
 
     def __init__(self, source, years, days=DEFAULT_EPISODE_DAYS):
@@ -62,6 +62,7 @@ class EpisodeData:
         self.years = np.array([d.year for d in self.dates])
         self.source_years = list(dict.fromkeys(self.years.tolist()))
         self.start_year, self.end_year = min(self.source_years), max(self.source_years)
+        self.release_bounds = source.release_bounds[self.source_indices]
         self.external = source.external[self.source_indices].copy()
         self.external.setflags(write=False)
         # Use the forecast issued on each original source date, including

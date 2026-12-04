@@ -110,7 +110,7 @@ def measure(env, commands):
     return dict(actions=commands.copy(), release=r['release'], storage=r['storage_end'],
                 deficit=r['service_shortfall_integrals']['ecological_flow']/1e9,
                 energy=r['energy']/1e6, mixed=r['mixed_rewards'], system=r['system_reward'],
-                lo=r['low'], hi=r['high'])
+                lo=r['low'], hi=r['high'], qmin=r['mapping_min'], qmax=r['mapping_max'])
 
 
 def stack(rows):
@@ -174,7 +174,8 @@ def compare(runner, net, base_net, states, base, name, output):
             isolated_system[i,j]=alt['deficit'].sum()-base['deficit'][i].sum()
     fixed=stack(fixed)
     q=runner.data.service_requirements.ecological_flow_m3s
-    grid=base['lo'][...,None]+(base['hi']-base['lo'])[...,None]*np.arange(100)/99
+    target=base['qmin'][...,None]+(base['qmax']-base['qmin'])[...,None]*np.arange(100)/99
+    grid=np.clip(target,base['lo'][...,None],base['hi'][...,None])
     compliant=grid >= q[None,:,None]*(1-1e-10)
     mass_shift=((prob-orig)*compliant).sum(2)
     # This expectation holds each realized upstream release fixed.
