@@ -16,6 +16,7 @@ model:
   hidden_sizes: [64, 128, 256, 256]
   activation_func: relu
   use_feature_normalization: false
+  hidden_layer_norm: true  # Actor and critic, after each hidden activation.
   initialization_method: orthogonal_
   gain: 0.01
   lr: 0.0005 #原来0.0003

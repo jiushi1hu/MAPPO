@@ -369,7 +369,9 @@ def load_checkpoint(path, data_root=None):
                 list(data.evaluation_years) != metadata['evaluation_years'] or
                 list(data.evaluation_labels) != metadata['evaluation_labels']):
             raise ValueError('Checkpoint dataset/split provenance mismatch')
-        if env.observation_metadata() != metadata['observation']:
+        saved_observation = dict(metadata['observation'])
+        saved_observation.setdefault('observation_normalization', 'original')
+        if env.observation_metadata() != saved_observation:
             raise ValueError('Checkpoint observation layout mismatch')
         if shared_actor:
             raw_dim = int(env.observation_space[0].shape[0])
@@ -662,7 +664,7 @@ class FrozenCascadePolicy:
             **storage_change_summary(initial, env.storage),
             max_balance_residual_m3=residual,
             **{key:value for key,value in feasible.items() if key not in totals}, **env.observation_metadata(),
-            **totals,
+            **env.observation_clipping_log(), **totals,
             reward_penalties=dict(env.reward_settings),
             action_overrides=[dict(episode_step=int(step), reservoir=name, action_index=int(index))
                               for (step, name), index in sorted(overrides.items())],

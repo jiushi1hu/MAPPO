@@ -69,6 +69,8 @@ class CascadeMAPPORunner(OnPolicyMARunner):
         seed = validate_seed(seed)
         self.data, self.physical_config = data, physical_config
         self.algo_args = args = copy.deepcopy(algo_args)
+        # Persist the effective setting in full and actor-only checkpoint model metadata.
+        args['model'].setdefault('hidden_layer_norm', True)
         args['algo']['gamma'] = validate_discount_factor(args['algo']['gamma'])
         args['algo']['gae_lambda'] = validate_gae_lambda(args['algo']['gae_lambda'])
         args['algo']['share_param'] = True

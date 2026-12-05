@@ -197,7 +197,7 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
     reward_metrics = EpisodeRewardMetrics(gamma)
     feasibility = FeasibilityRecorder(env.physics.feasibility_mode)
     energy, spill, residual = 0., 0., 0.
-    undiscounted_system_reward = 0.0
+    annual_metrics = []
     energy_by_reservoir, spill_by_reservoir = np.zeros(5), np.zeros(5)
     action_sum, active_count = np.zeros(5), np.zeros(5)
     head_sum, head_min, head_max = np.zeros(5), np.full(5, np.inf), np.full(5, -np.inf)
@@ -224,7 +224,24 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
                 episode_step=env.index-env.start, phase=phase,
                 training_steps=training_steps), step_log)
         reward_metrics.update(row)
-        undiscounted_system_reward += float(row['system_reward'])
+        day = env.data.dates[env.index-1]
+        if env.index-1 == env.start or day.year != env.data.dates[env.index-2].year:
+            annual_rewards = EpisodeRewardMetrics(1.)
+            annual_start = row['storage_start']
+            annual_energy = np.zeros(len(IDS))
+            annual_spill = 0.
+        annual_rewards.update(row)
+        annual_energy += row['energy']
+        annual_spill += float(row['spill'].sum()*env.physics.dt)
+        if env.index == env.stop or env.data.dates[env.index].year != day.year:
+            annual_metrics.append(dict(source_year=day.year, days=annual_rewards.steps,
+                undiscounted_system_return=annual_rewards.system_reward,
+                undiscounted_mixed_returns=annual_rewards.mixed_rewards.tolist(),
+                generation_TWh=float(annual_energy.sum()/1e6),
+                generation_by_reservoir_TWh=(annual_energy/1e6).tolist(), spill_m3=annual_spill,
+                service_shortfalls=annual_rewards.shortfall_summary(),
+                action_violation_rate=float(annual_rewards.action_violations.sum())/(len(IDS)*annual_rewards.steps),
+                **storage_change_summary(annual_start, row['storage_end'])))
         feasibility.capture(row)
         energy += float(row['energy'].sum())
         spill += float(row['spill'].sum()*env.physics.dt)
@@ -248,7 +265,7 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
         max_balance_residual_m3=residual, head_model=env.physics.head_model,
         head_data_status=env.physics.head_data_status,
         **storage_change_summary(initial, env.storage),
-        **env.observation_metadata())
+        **env.observation_metadata(), **env.observation_clipping_log())
     for i, name in enumerate(IDS):
         result[name+'_start_m3'] = float(initial[i])
         result[name+'_end_m3'] = float(env.storage[i])
@@ -259,7 +276,10 @@ def evaluate_policy(actors, data, physical_config, seed, episode, training_steps
         raise
     result.update(reward_metrics.summary(detailed=True), **reward_metadata(data),
         reward_penalties=env.reward_settings, reward_aggregation=REWARD_AGGREGATION)
-    result['undiscounted_system_reward'] = float(undiscounted_system_reward)
+    result['annual_metrics'] = annual_metrics
+    result['undiscounted_system_reward'] = sum(year['undiscounted_system_return'] for year in annual_metrics)
+    result['undiscounted_mixed_returns'] = np.sum(
+        [year['undiscounted_mixed_returns'] for year in annual_metrics], axis=0).tolist()
     result.update(feasibility.summary())
     result['level_trajectory'] = level_trajectory_summary([feasibility])
     result.update(episode_constraint_status(completed=True, physical_feasible=True,

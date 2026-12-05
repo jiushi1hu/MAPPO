@@ -16,6 +16,14 @@ def validate_replay_sources(saved, current):
                 and validator not in saved)
     if migrated:
         ignored_files.update((checkpoint, validator))
+    # The old MLP always used hidden LayerNorm. The optional version has
+    # identical module indices and parameters when the saved key is absent.
+    mlp = 'harl/models/base/mlp.py'
+    if (saved.get(mlp) == '4e1fa93c6a0ecff75b76763789f91b73d12fb732b631ccda50e6a98b9aba0e39'
+            and current.get(mlp) == '7eb4d5653f8c139f2504db6ffd6302650690fe4a224447c8f98d9f63bc957508'
+            and (migrated or saved.get(validator) ==
+                 'f763624718a835a1bbc73959f7f59fd8fa5de5f5d5a86367f5d4c85a96797d8a')):
+        ignored_files.update((mlp, validator))
     changes = sorted(path for path in saved.keys() | current.keys()
                      if saved.get(path) != current.get(path)
                      and not path.startswith(ignored_prefixes) and path not in ignored_files)

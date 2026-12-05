@@ -303,6 +303,10 @@ class CascadeData:
         self.release_bounds = load_release_bounds(bounds_file, self.dates)
         self.hashes[bounds_file.name] = hashlib.sha256(bounds_file.read_bytes()).hexdigest()
         self.inflow_forecast = load_inflow_forecast(self.root / INFLOW_FORECAST_FILE, self.dates)
+        training_forecasts = self.inflow_forecast[self.train_mask]
+        self.forecast_mean = training_forecasts.mean(axis=0)
+        forecast_std = training_forecasts.std(axis=0)
+        self.forecast_std = np.where(forecast_std > 0., forecast_std, 1.)
         self.hashes[INFLOW_FORECAST_FILE] = hashlib.sha256(
             (self.root / INFLOW_FORECAST_FILE).read_bytes()).hexdigest()
         initial = read_csv(self.root / rels[1])
@@ -329,6 +333,12 @@ class CascadeData:
             i, records[i]["installed_capacity_mw"])) for i in IDS])
         self.turbine_cap = np.array([float(records[i]["max_turbine_flow_m3s"]) for i in IDS])
         self.release_cap = np.array([float(records[i]["max_total_release_m3s"]) for i in IDS])
+        # Available inflow includes yesterday's upstream release. Its reference
+        # uses a known capacity, never a policy rollout or held-out observation.
+        self.inflow_reference = np.maximum(1., train_flow.max(axis=0) + np.r_[0., self.release_cap[:-1]])
+        self.forecast_reference = np.maximum(1., training_forecasts.max(axis=0))
+        self.inflow_reference.setflags(write=False)
+        self.forecast_reference.setflags(write=False)
         self.head = np.array([float(records[i]["typical_net_head_m"]) for i in IDS])
         self.anchors = {}
         anchor_rows = read_csv(self.root / rels[2])

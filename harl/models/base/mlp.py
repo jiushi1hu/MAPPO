@@ -5,7 +5,7 @@ from harl.utils.models_tools import init, get_active_func, get_init_method
 
 
 class MLPLayer(nn.Module):
-    def __init__(self, input_dim, hidden_sizes, initialization_method, activation_func):
+    def __init__(self, input_dim, hidden_sizes, initialization_method, activation_func, hidden_layer_norm=True):
         """Initialize the MLP layer.
         Args:
             input_dim: (int) input dimension.
@@ -22,18 +22,14 @@ class MLPLayer(nn.Module):
         def init_(m):
             return init(m, init_method, lambda x: nn.init.constant_(x, 0), gain=gain)
 
-        layers = [
-            init_(nn.Linear(input_dim, hidden_sizes[0])),
-            active_func,
-            nn.LayerNorm(hidden_sizes[0]),
-        ]
-
-        for i in range(1, len(hidden_sizes)):
-            layers += [
-                init_(nn.Linear(hidden_sizes[i - 1], hidden_sizes[i])),
-                active_func,
-                nn.LayerNorm(hidden_sizes[i]),
-            ]
+        if not isinstance(hidden_layer_norm, bool):
+            raise ValueError("hidden_layer_norm must be a boolean")
+        layers = []
+        for width in hidden_sizes:
+            layers.extend([init_(nn.Linear(input_dim, width)), active_func])
+            if hidden_layer_norm:
+                layers.append(nn.LayerNorm(width))
+            input_dim = width
 
         self.fc = nn.Sequential(*layers)
 
@@ -58,7 +54,8 @@ class MLPBase(nn.Module):
             self.feature_norm = nn.LayerNorm(obs_dim)
 
         self.mlp = MLPLayer(
-            obs_dim, self.hidden_sizes, self.initialization_method, self.activation_func
+            obs_dim, self.hidden_sizes, self.initialization_method, self.activation_func,
+            hidden_layer_norm=args.get("hidden_layer_norm", True)
         )
 
     def forward(self, x):

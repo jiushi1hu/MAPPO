@@ -38,9 +38,37 @@ that flag to render figures when an episode log or plot stem is supplied.
 selects the interpreter for automatic rendering. Existing outputs are exclusive.
 
 By default results stay in memory. Add a fresh `--episode-log` path to retain
-JSONL summaries and per-seed daily CSVs. Add
-`--save-checkpoints` to save final policies, or `--checkpoint-interval N` to also
-save every N updates. Checkpoints support inference replay, not training resume.
+JSONL summaries, per-seed daily CSVs and final inference checkpoints containing the
+actor, critic and ValueNorm. Use `--no-save-checkpoints` to omit checkpoints or
+`--checkpoint-interval N` to also save every N updates.
+
+With `--flow-normalization forecast_zscore`, each source reservoir's issued
+incremental-inflow forecast uses the mean and population standard deviation of its
+training-date forecasts. A constant training forecast uses a scale of 1 m³/s.
+The downstream actor receives the same standardized source value. The baseline
+uses observed-inflow training statistics; release_capacity uses outlet capacity.
+
+`--observation-normalization original` is the default and uses the configured
+flow normalization and multiplier. With `--observation-normalization bounded`,
+all 22 Hybrid features lie in [0, 1] except the seasonal sine and cosine in
+[-1, 1]. This mode supplies its own flow scaling. Each reservoir's issued forecast
+reference is its training maximum. Its available-inflow reference is the peak
+training incremental inflow plus the preceding reservoir's discharge capacity
+(zero upstream capacity for WDD). Both references have a 1 m³/s floor.
+Flows up to the reference map linearly to [0, 0.9]. A smooth increasing tail
+uses the remaining range for larger flows. The previous realized action maps
+[0, 1] to [0.1, 0.9], with monotonic tails for corrections outside the interval.
+Reset encodes the initial realized action of zero as 0.1.
+
+Bounded episode and evaluation records include `feature_normalization` formulas
+and references and `observation_clipping` counts and rates by reservoir and feature.
+The denominator is the number of executed decision days. Only final hard clipping
+counts. Smooth tail encodings and extra critic reads do not increment counts.
+
+Successful periodic evaluation windows and final held-out evaluations record
+`annual_metrics` in source-year order, including undiscounted returns, generation,
+spill, service deficits and storage endpoints. Episode discounted returns keep
+the training gamma across year boundaries.
 
 ## Data, observations and physical model
 

@@ -48,11 +48,15 @@ def main(argv=None):
                         help='Exactly five consecutive validation years')
     parser.add_argument('--seeds',nargs='+',type=int)
     parser.add_argument('--action-distribution', choices=tuple(ACTION_HEADS))
+    parser.add_argument('--hidden-layer-norm', choices=('true', 'false'),
+                        help='Apply LayerNorm after each Actor and Critic hidden activation (default: true)')
     parser.add_argument('--critic_mode', choices=('global', 'per_reservoir', 'shared_v_per_a'),
-                        help='Select scalar system GAE, five mixed-return values (default), or individual GAE with a shared system value')
+                        help='Select scalar system GAE, five mixed-return values, or individual GAE with a shared system value (default)')
     parser.add_argument('--action-bins',type=int,help='Discrete actions per reservoir (default: 100)')
-    parser.add_argument('--flow-normalization', choices=('baseline', 'release_capacity'),
-                        help='Use baseline forecast Z-scores or scale forecasts by source release capacity')
+    parser.add_argument('--observation-normalization', choices=('original', 'bounded'),
+                        help='Hybrid observation encoding (default: original). Bounded uses fixed physical and training references instead of the original flow options.')
+    parser.add_argument('--flow-normalization', choices=('baseline', 'release_capacity', 'forecast_zscore'),
+                        help='Scale forecasts using observed-flow moments, release capacity, or training forecast moments')
     parser.add_argument('--flow-observation-scale', type=float,
                         help='Common capacity multiplier (default: 1); also applies to forecasts in release_capacity mode')
     parser.add_argument('--gamma',type=float,help='Discount factor in [0,1]; 1 gives undiscounted episode return')
@@ -87,8 +91,11 @@ def main(argv=None):
                         help='Also print full configuration and JSON diagnostics; default console shows concise progress')
     parser.add_argument('--trajectory-diagnostics',action='store_true',
                         help='Link all five reservoirs daily physics to frozen own values/advantages; implies --diagnostics and requires --episode-log')
-    parser.add_argument('--save-checkpoints',action='store_true',
-                        help='Save final-policy actors, centralized critic and value normalization for evaluation replay; requires --episode-log')
+    checkpoint_flags = parser.add_mutually_exclusive_group()
+    checkpoint_flags.add_argument('--save-checkpoints',dest='save_checkpoints',action='store_true',
+                        help='Save actors, critic and ValueNorm (default with --episode-log)')
+    checkpoint_flags.add_argument('--no-save-checkpoints',dest='save_checkpoints',action='store_false')
+    parser.set_defaults(save_checkpoints=None)
     parser.add_argument('--save-round-actors', action='store_true',
                         help='Also save actor-only weights at round 0 and each completed update; requires --save-checkpoints')
     parser.add_argument('--checkpoint-interval',type=int,default=0,
@@ -104,6 +111,8 @@ def main(argv=None):
     parser.add_argument('--no-plot',action='store_true',
                         help='Skip all PNGs; retain daily CSVs with --episode-log')
     args = parser.parse_args(argv)
+    if args.save_checkpoints is None:
+        args.save_checkpoints = args.episode_log is not None
     if args.no_plot and args.plot_output is not None:
         parser.error('--plot-output requires plotting; remove --no-plot')
     if args.figures_only and (args.plot_output is None or args.episode_log is not None):
@@ -138,8 +147,12 @@ def main(argv=None):
         algo['critic_mode'] = args.critic_mode
     if args.flow_normalization is not None:
         physical['flow_normalization'] = args.flow_normalization
+    if args.observation_normalization is not None:
+        physical['observation_normalization'] = args.observation_normalization
     if args.action_distribution is not None:
         model['action_distribution'] = args.action_distribution
+    if args.hidden_layer_norm is not None:
+        model['hidden_layer_norm'] = args.hidden_layer_norm == 'true'
     if args.action_bins is not None:
         model['action_bins'] = args.action_bins
     if args.advantage_normalization is not None:
@@ -189,6 +202,8 @@ def main(argv=None):
                 raise ValueError(name+' must divide all collected daily transitions')
         if not isinstance(physical.get('use_daily_level_limits'),bool):
             raise ValueError('use_daily_level_limits must be a boolean')
+        if physical.get('observation_normalization', 'original') not in ('original', 'bounded'):
+            raise ValueError('observation_normalization must be original or bounded')
         for name in ('ecological_flow_scale', 'flow_observation_scale'):
             physical[name] = validate_service_scale(physical.get(name,1.),name)
         daily_level_ramp_limits(physical)

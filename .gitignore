@@ -1,0 +1,25 @@
+# macOS
+.DS_Store
+
+# 训练输出
+runs/
+wandb/
+logs/
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# 模型权重
+*.pt
+*.pth
+*.ckpt
+
+# 虚拟环境、IDE 配置
+.venv/
+venv/
+.env
+.vscode/
+.idea/

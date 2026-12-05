@@ -292,6 +292,7 @@ def run_parallel_experiment(data, physical, config, args):
     raw_observation_dim=len(actor_observation_features(daily_limits))
     horizon=physical.get('critic_remaining_horizon',False)
     actor_architecture=dict(parameter_sharing=True,network_count=1,optimizer_count=1,
+        hidden_layer_norm=config['model'].get('hidden_layer_norm', True),
         raw_observation_dim=raw_observation_dim,network_observation_dim=raw_observation_dim,
         identity_features='none',critic_output_dim=critic_dim,
         actor_observation_layout=ACTOR_OBSERVATION_LAYOUT,

@@ -182,6 +182,7 @@ def episode_record(env, rewards, energy_by_reservoir, seed, episode, gamma,
         gamma=float(gamma), gae_lambda=float(gae_lambda),
         reward_aggregation=REWARD_AGGREGATION, reward_definition=REWARD_DEFINITION,
         **env.observation_metadata(),
+        **env.observation_clipping_log(),
         reward_penalties=dict(env.reward_settings), reference_energy_MWh=env.physics.reference_energy,
         **storage_change_summary(env.initial_storage, env.storage),
         release_bounds_scope='current_transition')

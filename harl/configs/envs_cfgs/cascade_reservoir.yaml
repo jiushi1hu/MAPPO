@@ -3,8 +3,9 @@ critic_remaining_horizon: false  # Append remaining decisions / episode length t
 partial_episode_bootstrap: false  # Bootstrap training cutoffs from the physical next day.
 head_model: storage_sensitivity  # fixed reproduces the original typical-head model
 reservoir_ids: [WDD, BHT, XLD, XJB, THR]
-flow_normalization: baseline  # baseline or release_capacity
-flow_observation_scale: 1.0  # Features 2, 11, 15; also 3 and 16 in release_capacity mode.
+observation_normalization: original  # original or bounded
+flow_normalization: baseline  # original mode only: baseline, release_capacity or forecast_zscore
+flow_observation_scale: 1.0  # Features 2, 11, 16; also 3 and 17 in release_capacity mode.
 level_bounds_m:
   WDD: [945, 975]
   BHT: [765, 825]

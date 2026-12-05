@@ -268,7 +268,12 @@ def evaluate_periodic_policy(actors, data, physical_config, *, seed, evaluation_
     else:
         result.update({metric: measured[metric] for metric in STANDARDIZED_EVALUATION_FIELDS})
         result.update({key: measured[key] for key in correction_metrics})
+        if 'observation_clipping' in measured:
+            result.update(observation_clipping=measured['observation_clipping'],
+                          feature_normalization=measured['feature_normalization'])
         result.update(evaluator_return=measured['episode_reward'],
+            annual_metrics=measured['annual_metrics'],
+            undiscounted_mixed_returns=measured['undiscounted_mixed_returns'],
             system_evaluator_return=measured['episode_system_reward'],
             undiscounted_system_evaluator_return=measured['undiscounted_system_reward'],
             global_evaluator_return=measured['episode_global_reward'],
